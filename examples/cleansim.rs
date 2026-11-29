@@ -108,13 +108,26 @@ fn button(app: &adw::Application, text: &str) -> Option<gtk4::Button> {
         .find(|b| b.label().is_some_and(|l| l.replace('_', "") == text))
 }
 
-fn checks(app: &adw::Application) -> Vec<bool> {
+/// The dialog's row checks (not Select All).
+fn row_checks(app: &adw::Application) -> Vec<gtk4::CheckButton> {
     widgets(app)
         .into_iter()
         .filter(|w| w.is_mapped())
         .filter_map(|w| w.downcast::<gtk4::CheckButton>().ok())
-        .map(|c| c.is_active())
+        .filter(|c| c.label().as_deref() != Some("Select All"))
         .collect()
+}
+
+fn checks(app: &adw::Application) -> Vec<bool> {
+    row_checks(app).iter().map(|c| c.is_active()).collect()
+}
+
+fn select_all(app: &adw::Application) -> Option<gtk4::CheckButton> {
+    widgets(app)
+        .into_iter()
+        .filter(|w| w.is_mapped())
+        .filter_map(|w| w.downcast::<gtk4::CheckButton>().ok())
+        .find(|c| c.label().as_deref() == Some("Select All"))
 }
 
 fn editor(app: &adw::Application) -> gtk4::TextView {
@@ -269,11 +282,34 @@ async fn run(app: &adw::Application) -> u32 {
         let dir = case_dir("s4");
         let (doc, img, _) = plain_doc(&dir, "A4", "");
         r.check("s4 loads", load(app, &doc, "# A4").await);
-        act(app, "win.suggest-cleanup", None);
+        act(app, "win.cleanup-on-save", Some("off".to_variant()));
         edit(app, remove_link);
         r.check("s4 no toast (setting off)", no_toast(app).await);
         r.check("s4 image kept", img.exists());
-        act(app, "win.suggest-cleanup", None);
+        act(app, "win.cleanup-on-save", Some("suggest".to_variant()));
+        clear_toasts(app).await;
+    }
+
+    // 4b. Automatic: the dropped image goes to the Trash without asking;
+    // one a sibling still uses stays.
+    {
+        let dir = case_dir("s4b");
+        let (doc, img, name) = plain_doc(&dir, "A4b", "");
+        act(app, "win.cleanup-on-save", Some("auto".to_variant()));
+        r.check("s4b loads", load(app, &doc, "# A4b").await);
+        edit(app, remove_link);
+        r.check("s4b trashed toast", save_and_toast(app, "Moved 1 file to the Trash").await);
+        r.check("s4b image gone", !img.exists());
+        r.check("s4b image in Trash", trash_dir().join(&name).exists());
+        clear_toasts(app).await;
+        let (doc, img, name) = plain_doc(&dir, "C4b", "");
+        fs::write(dir.join("D4b.md"), format!("![x](assets/{name})\n")).unwrap();
+        r.check("s4b sibling loads", load(app, &doc, "# C4b").await);
+        edit(app, remove_link);
+        act(app, "win.save", None);
+        sleep(3500).await;
+        r.check("s4b sibling's image kept", img.exists() && !has_label(app, "Moved"));
+        act(app, "win.cleanup-on-save", Some("suggest".to_variant()));
         clear_toasts(app).await;
     }
 
@@ -392,6 +428,19 @@ async fn run(app: &adw::Application) -> u32 {
         // Sorted as listed: old.png, pic.png.
         let ticks = checks(app);
         r.check(&format!("s10 only pic ticked {ticks:?}"), ticks.len() == 2 && ticks.iter().filter(|t| **t).count() == 1);
+        let all = select_all(app);
+        r.check("s10 select all shown, mixed", all.as_ref().is_some_and(|a| a.is_inconsistent() && !a.is_active()));
+        let all = all.unwrap();
+        all.set_active(true);
+        r.check("s10 select all ticks every row", checks(app) == vec![true, true] && !all.is_inconsistent());
+        all.set_active(false);
+        r.check("s10 select all clears every row", checks(app) == vec![false, false]);
+        let rows = row_checks(app);
+        rows[0].set_active(true);
+        rows[1].set_active(true);
+        r.check("s10 ticking every row ticks select all", all.is_active() && !all.is_inconsistent());
+        rows[0].set_active(false);
+        r.check("s10 back to mixed", all.is_inconsistent() && checks(app) == vec![false, true]);
         button(app, "Move to Trash").unwrap().emit_clicked();
         r.check("s10 pic gone", wait(4000, || !dir.join("assets/pic.png").exists()).await);
         r.check("s10 old kept", dir.join("assets/old.png").exists());

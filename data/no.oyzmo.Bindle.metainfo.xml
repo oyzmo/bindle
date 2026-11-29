@@ -46,6 +46,14 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.44.0" date="2026-11-29">
+      <description>
+        <ul>
+          <li>Unused assets on save can now be left alone, suggested or moved to the Trash automatically</li>
+          <li>Clean Up Assets has a Select All check</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.43.4" date="2026-11-25">
       <description>
         <ul>

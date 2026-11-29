@@ -149,7 +149,7 @@ pub struct App {
     /// File names the document linked to at its last load or save; a save
     /// that drops some suggests Clean Up Assets (`suggest_cleanup`).
     saved_refs: RefCell<HashSet<String>>,
-    suggest_cleanup: Cell<bool>,
+    cleanup_on_save: Cell<CleanupOnSave>,
     title: adw::WindowTitle,
     buffer: gtk4::TextBuffer,
     editor: gtk4::TextView,
@@ -778,7 +778,11 @@ impl App {
         headings_section.append(Some("Raise All _Headings (−#)"), Some("win.headings-raise"));
         headings_section.append(Some("Lower All H_eadings (+#)"), Some("win.headings-lower"));
         headings_section.append(Some("Clean Up _Assets…"), Some("win.clean-assets"));
-        headings_section.append(Some("_Suggest Clean Up on Save"), Some("win.suggest-cleanup"));
+        let on_save = gio::Menu::new();
+        on_save.append(Some("Leave Them"), Some("win.cleanup-on-save::off"));
+        on_save.append(Some("Suggest Clean Up"), Some("win.cleanup-on-save::suggest"));
+        on_save.append(Some("Move to Trash Automatically"), Some("win.cleanup-on-save::auto"));
+        headings_section.append_submenu(Some("Unused Assets on _Save"), &on_save);
         menu.append_section(None, &headings_section);
 
         let view_section = gio::Menu::new();
@@ -954,7 +958,7 @@ impl App {
             cleanup_toast: RefCell::new(None),
             cleanup_seq: Cell::new(0),
             saved_refs: RefCell::new(HashSet::new()),
-            suggest_cleanup: Cell::new(settings.suggest_cleanup),
+            cleanup_on_save: Cell::new(CleanupOnSave::from_settings(&settings)),
             title,
             buffer,
             editor,
@@ -1904,16 +1908,18 @@ impl App {
         self.window.add_action(&action);
 
         let action = gio::SimpleAction::new_stateful(
-            "suggest-cleanup",
-            None,
-            &self.suggest_cleanup.get().to_variant(),
+            "cleanup-on-save",
+            Some(glib::VariantTy::STRING),
+            &self.cleanup_on_save.get().as_str().to_variant(),
         );
         let state = self.clone();
-        action.connect_activate(move |action, _| {
-            let enabled = !state.suggest_cleanup.get();
-            action.set_state(&enabled.to_variant());
-            state.suggest_cleanup.set(enabled);
-            if !enabled {
+        action.connect_activate(move |action, parameter| {
+            let Some(mode) = parameter.and_then(|p| p.str()).and_then(CleanupOnSave::from_str) else {
+                return;
+            };
+            action.set_state(&mode.as_str().to_variant());
+            state.cleanup_on_save.set(mode);
+            if mode == CleanupOnSave::Off {
                 if let Some((old, _)) = state.cleanup_toast.take() {
                     old.dismiss();
                 }
@@ -2785,7 +2791,8 @@ impl App {
         glib::spawn_future_local(async move {
             let Ok(Ok(found)) = gio::spawn_blocking(scan).await else { return };
             // Switched off, or a newer save made this target stale.
-            if !state.suggest_cleanup.get() || state.cleanup_seq.get() != seq {
+            let mode = state.cleanup_on_save.get();
+            if mode == CleanupOnSave::Off || state.cleanup_seq.get() != seq {
                 return;
             }
             let unused: HashSet<String> = found
@@ -2795,6 +2802,21 @@ impl App {
                 .collect();
             if unused.is_empty() {
                 return;
+            }
+            // Automatic: trash exactly what the suggestion would tick —
+            // files this save dropped that the scan confirms nothing uses —
+            // after the same re-checks as the dialog's Move to Trash. If the
+            // document moved on meanwhile (edited, rewritten), fall back to
+            // offering it, since the next save won't see these drops again.
+            if mode == CleanupOnSave::Auto {
+                let rels: Vec<String> = found
+                    .iter()
+                    .map(|(c, _)| c.rel.clone())
+                    .filter(|rel| unused.contains(rel.rsplit('/').next().unwrap_or(rel)))
+                    .collect();
+                if state.target_unchanged(&target).await.is_ok() {
+                    return state.trash_assets(&target, rels);
+                }
             }
             let what = match (unused.len(), unused.iter().all(|n| cleanup::is_image_name(n))) {
                 (1, true) => "1 image".to_string(),
@@ -2903,18 +2925,59 @@ impl App {
         scroller.set_propagate_natural_height(true);
         scroller.set_max_content_height(320);
         scroller.set_child(Some(&list));
-        dialog.set_extra_child(Some(&scroller));
+        let extra = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        let select_all = gtk4::CheckButton::with_label("Select All");
+        select_all.set_margin_start(8);
+        if checks.len() > 1 {
+            extra.append(&select_all);
+        }
+        extra.append(&scroller);
+        dialog.set_extra_child(Some(&extra));
         dialog.add_responses(&[("cancel", "_Cancel"), ("trash", "Move to _Trash")]);
         dialog.set_response_appearance("trash", adw::ResponseAppearance::Destructive);
         dialog.set_default_response(Some("cancel"));
         dialog.set_close_response("cancel");
         let any = |checks: &[gtk4::CheckButton]| checks.iter().any(|c| c.is_active());
+        // Select All mirrors the rows: ticked when all are, mixed when some.
+        let sync_all = |all: &gtk4::CheckButton, checks: &[gtk4::CheckButton]| {
+            let on = checks.iter().filter(|c| c.is_active()).count();
+            all.set_inconsistent(on > 0 && on < checks.len());
+            all.set_active(on == checks.len());
+        };
         dialog.set_response_enabled("trash", any(&checks));
+        sync_all(&select_all, &checks);
         let checks = Rc::new(checks);
+        // Set while Select All writes the rows, so their handlers don't
+        // write it back halfway through.
+        let bulk = Rc::new(Cell::new(false));
         for check in checks.iter() {
             let d = dialog.clone();
             let all = checks.clone();
-            check.connect_toggled(move |_| d.set_response_enabled("trash", any(&all)));
+            let select_all = select_all.clone();
+            let bulk = bulk.clone();
+            check.connect_toggled(move |_| {
+                d.set_response_enabled("trash", any(&all));
+                if !bulk.get() {
+                    bulk.set(true);
+                    sync_all(&select_all, &all);
+                    bulk.set(false);
+                }
+            });
+        }
+        {
+            let checks = checks.clone();
+            select_all.connect_toggled(move |all| {
+                if bulk.get() {
+                    return;
+                }
+                bulk.set(true);
+                let on = all.is_active();
+                all.set_inconsistent(false);
+                for check in checks.iter() {
+                    check.set_active(on);
+                }
+                bulk.set(false);
+            });
         }
         // Another document's dialog: say whose files these are.
         if !self.shows_target(&target) {
@@ -6131,7 +6194,7 @@ impl App {
         *self.saved_refs.borrow_mut() = now;
         // Captured before `then`, which may open another document: the
         // suggestion keeps pointing at this one.
-        if !dropped.is_empty() && self.suggest_cleanup.get() && self.doc_kind().is_markdown() {
+        if !dropped.is_empty() && self.cleanup_on_save.get() != CleanupOnSave::Off && self.doc_kind().is_markdown() {
             if let Ok(target) = self.saved_target() {
                 self.suggest_cleanup(target, dropped);
             }
@@ -7378,7 +7441,7 @@ impl App {
             ("italic", enabled),
             ("word-wrap", kind.wrap_lines()),
             ("clean-assets", kind.is_markdown()),
-            ("suggest-cleanup", kind.is_markdown()),
+            ("cleanup-on-save", kind.is_markdown()),
         ] {
             if let Some(action) = self.window.lookup_action(name) {
                 if let Ok(action) = action.downcast::<gio::SimpleAction>() {
@@ -7451,7 +7514,8 @@ impl App {
             preview_line_numbers: self.preview_line_numbers.get(),
             preview_viewport: self.preview_viewport.get(),
             preview_tooltips: self.preview_tooltips.get(),
-            suggest_cleanup: self.suggest_cleanup.get(),
+            suggest_cleanup: self.cleanup_on_save.get() != CleanupOnSave::Off,
+            auto_cleanup: self.cleanup_on_save.get() == CleanupOnSave::Auto,
             word_wrap: self.word_wrap.get(),
             editor_font: self.editor_font.get().as_str().to_string(),
             preview_font: self.preview_font.get().as_str().to_string(),
@@ -7578,6 +7642,42 @@ fn with_thumbs(
             (candidate, thumb)
         })
         .collect()
+}
+
+/// What a save that drops links to asset files does about them (menu
+/// "Unused Assets on Save").
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupOnSave {
+    Off,
+    Suggest,
+    Auto,
+}
+
+impl CleanupOnSave {
+    fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "off" => Some(Self::Off),
+            "suggest" => Some(Self::Suggest),
+            "auto" => Some(Self::Auto),
+            _ => None,
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Suggest => "suggest",
+            Self::Auto => "auto",
+        }
+    }
+
+    fn from_settings(settings: &Settings) -> Self {
+        match (settings.suggest_cleanup, settings.auto_cleanup) {
+            (false, _) => Self::Off,
+            (true, false) => Self::Suggest,
+            (true, true) => Self::Auto,
+        }
+    }
 }
 
 fn moved_message(n: usize) -> String {
