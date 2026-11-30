@@ -4038,7 +4038,16 @@ impl App {
             let frozen = self.frozen_files.borrow();
             let mut order = self.files_order.borrow_mut();
             order.retain(|p| recent.contains(p) || frozen.contains(p));
-            for path in recent.iter().rev().chain(frozen.iter()) {
+            // A newly opened file goes on top (under the pinned ones, which
+            // `pinned_first` puts first); rows already shown keep their place.
+            // `recent` is newest first, so walking it oldest first and
+            // inserting at the front leaves the newest on top.
+            for path in recent.iter().rev() {
+                if !order.contains(path) {
+                    order.insert(0, path.clone());
+                }
+            }
+            for path in frozen.iter() {
                 if !order.contains(path) {
                     order.push(path.clone());
                 }
