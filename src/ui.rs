@@ -416,6 +416,46 @@ fn register_icons() {
     }
 }
 
+/// How long `hold_mark_scroll` keeps re-aiming at its line.
+const HOLD_SCROLL_MAX_US: i64 = 1_500_000;
+
+/// Scroll `view` so `mark` sits at the top, and keep it there while the
+/// fresh layout settles. A queued `scroll_to_mark` places the line using
+/// GTK's estimated heights for the lines above it; once those are measured
+/// the content above grows while the scroll value stays put, so the view
+/// slid back towards the start (a document left at section 117 reopened at
+/// section 29). So re-aim on every frame in which the layout's height
+/// changed, until it has been still for a few frames. Stops early when the
+/// mark is moved or the buffer replaced (another scroll or document took
+/// over).
+fn hold_mark_scroll(view: &gtk4::TextView, mark: &gtk4::TextMark) {
+    view.scroll_to_mark(mark, 0.0, true, 0.0, 0.0);
+    let buffer = view.buffer();
+    let offset = buffer.iter_at_mark(mark).offset();
+    let chars = buffer.char_count();
+    let until = glib::monotonic_time() + HOLD_SCROLL_MAX_US;
+    let (mark, upper, still) = (mark.clone(), Cell::new(-1.0), Cell::new(0));
+    view.add_tick_callback(move |view, _| {
+        let buffer = view.buffer();
+        let Some(adj) = view.vadjustment() else { return glib::ControlFlow::Break };
+        if mark.is_deleted()
+            || buffer.char_count() != chars
+            || buffer.iter_at_mark(&mark).offset() != offset
+            || glib::monotonic_time() > until
+        {
+            return glib::ControlFlow::Break;
+        }
+        if (adj.upper() - upper.get()).abs() > 0.5 {
+            upper.set(adj.upper());
+            still.set(0);
+            view.scroll_to_mark(&mark, 0.0, true, 0.0, 0.0);
+        } else {
+            still.set(still.get() + 1);
+        }
+        if still.get() < 10 { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+    });
+}
+
 pub fn fix_font_rendering() {
     if let Some(settings) = gtk4::Settings::default() {
         let manual = settings
@@ -3595,6 +3635,14 @@ impl App {
         self.remote_banner.set_revealed(
             rendered.saw_remote && policy == RemotePolicy::Ask && !self.doc_allows_remote.get(),
         );
+        // The main view leads: in edit mode with "Follow editor" on, the
+        // preview takes its place from the restored editor, and a restore
+        // of its own would fight that. In view mode it is the other way
+        // round, so the editor's restore must not drag the preview along.
+        let restore_top = restore_top.filter(|_| self.view_mode.get() || !self.follow_cursor.get());
+        if restore_top.is_some() {
+            self.preview_leads_until.set(glib::monotonic_time() + HOLD_SCROLL_MAX_US);
+        }
         let restore_iter = restore_top
             .and_then(|top| self.preview_map.borrow().preview_offset(top))
             .filter(|&offset| offset > 0)
@@ -3610,7 +3658,7 @@ impl App {
                 adj.set_value(adj.lower());
             }
             let mark = self.preview_scroll_mark(&iter);
-            self.preview.scroll_to_mark(&mark, 0.0, true, 0.0, 0.0);
+            hold_mark_scroll(&self.preview, &mark);
         } else if let Some(adj) = adj {
             adj.set_value(restore);
             // Hold the position through the relayout: height revalidation can
@@ -5302,19 +5350,16 @@ impl App {
             return;
         };
         doc.cursor = self.buffer.iter_at_mark(&self.buffer.get_insert()).offset();
+        // By y, not `iter_at_location`: the view's top-left corner is in
+        // the left margin, which GTK reports as not over text (None), so the
+        // position was never recorded.
         if self.editor.is_mapped() {
-            let rect = self.editor.visible_rect();
-            if let Some(iter) = self.editor.iter_at_location(rect.x(), rect.y()) {
-                doc.editor_top = iter.offset();
-            }
+            let (iter, _) = self.editor.line_at_y(self.editor.visible_rect().y());
+            doc.editor_top = iter.offset();
         }
         if self.preview.is_mapped() {
-            let rect = self.preview.visible_rect();
-            let top = self.preview.iter_at_location(rect.x(), rect.y()).map(|mut iter| {
-                iter.set_line_offset(0);
-                iter.offset()
-            });
-            if let Some(top) = top.and_then(|top| self.preview_map.borrow().source_offset(top)) {
+            let (iter, _) = self.preview.line_at_y(self.preview.visible_rect().y());
+            if let Some(top) = self.preview_map.borrow().source_offset(iter.offset()) {
                 doc.preview_top = top;
             }
         }
@@ -5796,7 +5841,7 @@ impl App {
                 }
                 None => self.buffer.create_mark(Some("restore-top"), &iter, true),
             };
-            self.editor.scroll_to_mark(&mark, 0.0, true, 0.0, 0.0);
+            hold_mark_scroll(&self.editor, &mark);
         }
         self.restore_preview_top.set((preview_top > 0).then_some(preview_top));
     }
