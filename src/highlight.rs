@@ -22,6 +22,7 @@ pub const TAGS: &[&str] = &[
     "hl-code",
     "hl-strong",
     "hl-emph",
+    "hl-strike",
     "hl-link",
     "hl-url",
     "hl-key",
@@ -51,6 +52,7 @@ pub fn setup_tags(buffer: &gtk4::TextBuffer) {
         .name("hl-emph")
         .style(gtk4::pango::Style::Italic)
         .build());
+    add(TextTag::builder().name("hl-strike").strikethrough(true).build());
     add(TextTag::builder()
         .name("hl-link")
         .underline(gtk4::pango::Underline::Single)
@@ -418,7 +420,7 @@ fn markdown(text: &str) -> Vec<Span> {
     out
 }
 
-/// Inline markdown on one line: code spans, links, bold, italic.
+/// Inline markdown on one line: code spans, links, strikethrough, bold, italic.
 fn inline_markdown(chars: &[char], from: usize, base: i32, out: &mut Vec<Span>) {
     let n = chars.len();
     let mut used = vec![false; n];
@@ -462,6 +464,46 @@ fn inline_markdown(chars: &[char], from: usize, base: i32, out: &mut Vec<Span>) 
             }
         }
         i += 1;
+    }
+    // ~~strike~~ / ~strike~ (GFM: closer is a run of the same length;
+    // pulldown-cmark accepts both). Not marked used: emphasis may nest inside.
+    let tilde_run = |k: usize| {
+        let mut e = k;
+        while e < n && chars[e] == '~' {
+            e += 1;
+        }
+        e - k
+    };
+    let mut i = from;
+    while i < n {
+        if chars[i] != '~' || used[i] {
+            i += 1;
+            continue;
+        }
+        let len = tilde_run(i);
+        if (i > from && chars[i - 1] == '~') || len > 2 {
+            i += len;
+            continue;
+        }
+        let open_ok = chars.get(i + len).is_some_and(|c| !c.is_whitespace());
+        let close = open_ok
+            .then(|| {
+                (i + len + 1..n).find(|&j| {
+                    chars[j] == '~'
+                        && chars[j - 1] != '~'
+                        && !used[j]
+                        && tilde_run(j) == len
+                        && !chars[j - 1].is_whitespace()
+                })
+            })
+            .flatten();
+        match close {
+            Some(j) => {
+                push(out, base + i as i32, base + (j + len) as i32, "hl-strike");
+                i = j + len;
+            }
+            None => i += len,
+        }
     }
     // **bold** / __bold__.
     for d in ['*', '_'] {
@@ -937,6 +979,17 @@ mod tests {
         assert!(has(&s, "hl-code", "raw"));
         assert!(has(&s, "hl-link", "[x]"));
         assert!(has(&s, "hl-url", "(http://y)"));
+    }
+
+    #[test]
+    fn markdown_strikethrough() {
+        let s = tagged("a ~~gone~~ b ~one~ c ~~x **y**~~ `~~no~~` ~~~z~~~ ~~ sp~~\n", DocKind::Markdown);
+        assert!(has(&s, "hl-strike", "~~gone~~"));
+        assert!(has(&s, "hl-strike", "~one~"));
+        assert!(has(&s, "hl-strike", "~~x **y**~~"));
+        assert!(has(&s, "hl-strong", "**y**"));
+        assert!(!s.iter().any(|(t, x)| t == "hl-strike" && x.contains("no")));
+        assert!(!s.iter().any(|(t, x)| t == "hl-strike" && (x.contains('z') || x.contains("sp"))));
     }
 
     #[test]

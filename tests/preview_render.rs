@@ -493,3 +493,34 @@ fn a_loose_list_item_keeps_its_paragraphs_apart() {
     assert!(text.contains("• first\n\n  second"), "{text:?}");
     assert!(text.contains("• ☐ task\n\n  more"), "{text:?}");
 }
+
+#[test]
+fn table_cells_keep_their_inline_formatting() {
+    if gtk4::init().is_err() {
+        return;
+    }
+    let buffer = gtk4::TextBuffer::new(None);
+    preview::setup_tags(&buffer);
+    let md = "> | h | **k** |\n> |---|---|\n> | ~~gone~~ and *it* | `c` [l](x) |\n";
+    let rendered = preview::render(&buffer, md, None, false, None, None);
+    let chars = tagged(&buffer);
+    let text: String = chars.iter().map(|(c, _)| c).collect();
+    assert!(text.contains("gone and it"), "{text}");
+    let tags_at = |needle: &str| {
+        let p = text.find(needle).unwrap();
+        chars[text[..p].chars().count()].1.clone()
+    };
+    let has = |needle: &str, tag: &str| tags_at(needle).iter().any(|t| t == tag);
+    assert!(has("gone", "strike"));
+    assert!(!has(" and", "strike"));
+    assert!(has("it ", "italic"));
+    assert!(has("c ", "code"));
+    assert!(has("k", "bold"));
+    // Inert in tables, so not styled as a link; the enclosing quote still applies.
+    assert!(!has("l\n", "link") && has("l\n", "quote"));
+    // A cell of several runs is inexact and anchors to the cell's start.
+    let p = text.chars().collect::<Vec<_>>();
+    let at = find_char_offset(&p, "it");
+    let src = rendered.source_map.source_offset(at).unwrap() as usize;
+    assert!(md.chars().skip(src).collect::<String>().starts_with("gone"));
+}

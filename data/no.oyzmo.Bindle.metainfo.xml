@@ -46,6 +46,11 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.44.5" date="2026-11-30">
+      <description>
+        <p>Strikethrough is now shown in the editor too, and bold, strikethrough and code inside table cells keep their formatting in the preview</p>
+      </description>
+    </release>
     <release version="1.44.4" date="2026-11-30">
       <description>
         <ul>

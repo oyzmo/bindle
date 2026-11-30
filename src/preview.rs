@@ -483,12 +483,35 @@ impl CharPos<'_> {
 struct TableCell {
     text: String,
     src: Option<(i32, bool)>,
+    /// Inline formatting (bold, strike, code…) as (char offset, tags) runs,
+    /// each lasting to the next; reapplied piece by piece in `emit_table`.
+    runs: Vec<(usize, Vec<&'static str>)>,
+}
+
+impl TableCell {
+    /// The tags runs overlapping `text[at..at + len]`, clipped to it, with
+    /// offsets relative to `at`.
+    fn runs_in(&self, at: usize, len: usize) -> Vec<(usize, usize, &[&'static str])> {
+        let end = at + len;
+        let mut out = Vec::new();
+        for (k, (start, tags)) in self.runs.iter().enumerate() {
+            let stop = self.runs.get(k + 1).map_or(usize::MAX, |r| r.0);
+            let (a, b) = ((*start).max(at), stop.min(end));
+            if a < b {
+                out.push((a - at, b - at, tags.as_slice()));
+            }
+        }
+        out
+    }
 }
 
 /// Cell grid collected while parsing a table; row 0 is the header.
 #[derive(Default)]
 struct TableState {
     rows: Vec<Vec<TableCell>>,
+    /// `Renderer::tags` depth when the table opened: tags above it are the
+    /// cell's own inline formatting.
+    tag_base: usize,
     /// Source char offset where each row starts, parallel to `rows`.
     row_src: Vec<Option<i32>>,
 }
@@ -625,6 +648,13 @@ impl<'a> Renderer<'a> {
                     // Concatenated runs: the first run's exact anchor no
                     // longer maps the whole cell char-for-char.
                     cell.src = cell.src.map(|(start, _)| (start, false));
+                }
+                // Links stay inert in tables, so they don't get link styling.
+                let tags: Vec<&'static str> =
+                    self.tags[table.tag_base.min(self.tags.len())..].iter().copied().filter(|t| *t != "link").collect();
+                let at = cell.text.chars().count();
+                if cell.runs.last().map(|r| &r.1) != Some(&tags) {
+                    cell.runs.push((at, tags));
                 }
                 cell.text.push_str(text);
             }
@@ -833,7 +863,7 @@ impl<'a> Renderer<'a> {
             }
             Tag::Table(_) => {
                 self.block_gap();
-                self.table = Some(TableState::default());
+                self.table = Some(TableState { tag_base: self.tags.len(), ..Default::default() });
             }
             Tag::TableHead | Tag::TableRow => {
                 if let Some(table) = &mut self.table {
@@ -1097,7 +1127,23 @@ impl<'a> Renderer<'a> {
                     if header {
                         self.tags.push("bold");
                     }
-                    self.insert(text);
+                    let cell = row.get(i);
+                    let runs = cell.map(|c| c.runs_in(at as usize, text.chars().count())).unwrap_or_default();
+                    if runs.is_empty() {
+                        self.insert(text);
+                    } else {
+                        let chars: Vec<char> = text.chars().collect();
+                        let base = self.map_src;
+                        for (a, b, tags) in runs {
+                            let part: String = chars[a..b].iter().collect();
+                            self.map_src = base.map(|(s, exact)| if exact { (s + a as i32, true) } else { (s, false) });
+                            let depth = self.tags.len();
+                            self.tags.extend_from_slice(tags);
+                            self.insert(&part);
+                            self.tags.truncate(depth);
+                        }
+                        self.map_src = base;
+                    }
                     if header {
                         self.tags.pop();
                     }
