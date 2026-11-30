@@ -156,6 +156,10 @@ pub struct App {
     preview: gtk4::TextView,
     editor_scroll: gtk4::ScrolledWindow,
     preview_scroll: gtk4::ScrolledWindow,
+    /// Bumped by any user input on the editor/preview scroller (scroll,
+    /// key, press): `hold_mark_scroll` steps aside the moment it moves.
+    editor_touched: Rc<Cell<u64>>,
+    preview_touched: Rc<Cell<u64>>,
     /// Recent documents, one click to open: the sidebar's top slot, so its
     /// rows stay put when a non-markdown file hides the panels below.
     files_panel: gtk4::Box,
@@ -427,9 +431,12 @@ const HOLD_SCROLL_MAX_US: i64 = 1_500_000;
 /// section 29). So re-aim on every frame in which the layout's height
 /// changed, until it has been still for a few frames. Stops early when the
 /// mark is moved or the buffer replaced (another scroll or document took
-/// over).
-fn hold_mark_scroll(view: &gtk4::TextView, mark: &gtk4::TextMark) {
+/// over), and the moment the user scrolls, types or clicks in the view
+/// (`touched`, from `watch_user_input`), so it never pulls the view back
+/// from under them.
+fn hold_mark_scroll(view: &gtk4::TextView, mark: &gtk4::TextMark, touched: &Rc<Cell<u64>>) {
     view.scroll_to_mark(mark, 0.0, true, 0.0, 0.0);
+    let (touched, seen) = (touched.clone(), touched.get());
     let buffer = view.buffer();
     let offset = buffer.iter_at_mark(mark).offset();
     let chars = buffer.char_count();
@@ -439,6 +446,7 @@ fn hold_mark_scroll(view: &gtk4::TextView, mark: &gtk4::TextMark) {
         let buffer = view.buffer();
         let Some(adj) = view.vadjustment() else { return glib::ControlFlow::Break };
         if mark.is_deleted()
+            || touched.get() != seen
             || buffer.char_count() != chars
             || buffer.iter_at_mark(&mark).offset() != offset
             || glib::monotonic_time() > until
@@ -454,6 +462,28 @@ fn hold_mark_scroll(view: &gtk4::TextView, mark: &gtk4::TextMark) {
         }
         if still.get() < 10 { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
     });
+}
+
+/// A counter bumped by every scroll, key press, button press or touch that
+/// reaches `scroller` (capture phase, so the view's own handlers can't hide
+/// it; it observes and never claims an event).
+fn watch_user_input(scroller: &gtk4::ScrolledWindow) -> Rc<Cell<u64>> {
+    let count = Rc::new(Cell::new(0u64));
+    let controller = gtk4::EventControllerLegacy::new();
+    controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
+    let bump = count.clone();
+    controller.connect_event(move |_, event| {
+        use gtk4::gdk::EventType;
+        if matches!(
+            event.event_type(),
+            EventType::Scroll | EventType::KeyPress | EventType::ButtonPress | EventType::TouchBegin
+        ) {
+            bump.set(bump.get().wrapping_add(1));
+        }
+        glib::Propagation::Proceed
+    });
+    scroller.add_controller(controller);
+    count
 }
 
 pub fn fix_font_rendering() {
@@ -991,6 +1021,8 @@ impl App {
             );
         }
 
+        let editor_touched = watch_user_input(&editor_scroll);
+        let preview_touched = watch_user_input(&preview_scroll);
         let state = Rc::new(App {
             window,
             toasts,
@@ -1078,6 +1110,8 @@ impl App {
             remember_folds: Cell::new(settings.remember_folds),
             syncing_cursor: Cell::new(false),
             preview_leads_until: Cell::new(0),
+            editor_touched,
+            preview_touched,
             remote_policy: Cell::new(RemotePolicy::from_str(&settings.remote_images)),
             doc_allows_remote: Cell::new(false),
             color_scheme: Cell::new(ColorScheme::from_str(&settings.color_scheme)),
@@ -3658,7 +3692,7 @@ impl App {
                 adj.set_value(adj.lower());
             }
             let mark = self.preview_scroll_mark(&iter);
-            hold_mark_scroll(&self.preview, &mark);
+            hold_mark_scroll(&self.preview, &mark, &self.preview_touched);
         } else if let Some(adj) = adj {
             adj.set_value(restore);
             // Hold the position through the relayout: height revalidation can
@@ -5841,7 +5875,7 @@ impl App {
                 }
                 None => self.buffer.create_mark(Some("restore-top"), &iter, true),
             };
-            hold_mark_scroll(&self.editor, &mark);
+            hold_mark_scroll(&self.editor, &mark, &self.editor_touched);
         }
         self.restore_preview_top.set((preview_top > 0).then_some(preview_top));
     }
