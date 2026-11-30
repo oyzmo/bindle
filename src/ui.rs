@@ -160,6 +160,9 @@ pub struct App {
     /// key, press): `hold_mark_scroll` steps aside the moment it moves.
     editor_touched: Rc<Cell<u64>>,
     preview_touched: Rc<Cell<u64>>,
+    /// The running position restore, per view (`hold_mark_scroll`).
+    editor_hold: Rc<ScrollHold>,
+    preview_hold: Rc<ScrollHold>,
     /// Recent documents, one click to open: the sidebar's top slot, so its
     /// rows stay put when a non-markdown file hides the panels below.
     files_panel: gtk4::Box,
@@ -420,48 +423,101 @@ fn register_icons() {
     }
 }
 
-/// How long `hold_mark_scroll` keeps re-aiming at its line.
-const HOLD_SCROLL_MAX_US: i64 = 1_500_000;
+/// How long `hold_mark_scroll` keeps re-aiming at its line. Long enough
+/// for the preview's thumbnails to decode and land, which re-lays out
+/// everything above the line.
+const HOLD_SCROLL_MAX_US: i64 = 2_000_000;
+
+/// One view's `hold_mark_scroll`: `epoch` moves when a newer scroll or a
+/// document load takes over (`cancel`), `live` while a hold still runs.
+#[derive(Default)]
+struct ScrollHold {
+    epoch: Cell<u64>,
+    live: Cell<bool>,
+}
+
+impl ScrollHold {
+    fn cancel(&self) {
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+        self.live.set(false);
+    }
+}
 
 /// Scroll `view` so `mark` sits at the top, and keep it there while the
 /// fresh layout settles. A queued `scroll_to_mark` places the line using
 /// GTK's estimated heights for the lines above it; once those are measured
 /// the content above grows while the scroll value stays put, so the view
 /// slid back towards the start (a document left at section 117 reopened at
-/// section 29). So re-aim on every frame in which the layout's height
-/// changed, until it has been still for a few frames. Stops early when the
-/// mark is moved or the buffer replaced (another scroll or document took
-/// over), and the moment the user scrolls, types or clicks in the view
-/// (`touched`, from `watch_user_input`), so it never pulls the view back
-/// from under them.
-fn hold_mark_scroll(view: &gtk4::TextView, mark: &gtk4::TextMark, touched: &Rc<Cell<u64>>) {
+/// section 29). Thumbnails landing later re-render the preview and grow it
+/// again. So re-aim on every frame in which the layout's height or the
+/// line's own position changed, for `HOLD_SCROLL_MAX_US`. Stops early when
+/// `hold` is cancelled (another scroll or document took over) and the
+/// moment the user scrolls, types or clicks in any of `touched` (from
+/// `watch_user_input`), so it never pulls the view back from under them.
+/// `on_end` runs once when it stops, for whatever reason.
+fn hold_mark_scroll(
+    view: &gtk4::TextView,
+    mark: &gtk4::TextMark,
+    touched: &[&Rc<Cell<u64>>],
+    hold: &Rc<ScrollHold>,
+    on_end: impl Fn() + 'static,
+) {
+    hold.cancel();
+    let epoch = hold.epoch.get();
+    hold.live.set(true);
     view.scroll_to_mark(mark, 0.0, true, 0.0, 0.0);
-    let (touched, seen) = (touched.clone(), touched.get());
-    let buffer = view.buffer();
-    let offset = buffer.iter_at_mark(mark).offset();
-    let chars = buffer.char_count();
+    let touched: Vec<_> = touched.iter().map(|t| ((*t).clone(), t.get())).collect();
     let until = glib::monotonic_time() + HOLD_SCROLL_MAX_US;
-    let (mark, upper, still) = (mark.clone(), Cell::new(-1.0), Cell::new(0));
+    let (mark, hold, aimed) = (mark.clone(), hold.clone(), Cell::new((-1.0, i32::MIN)));
     view.add_tick_callback(move |view, _| {
-        let buffer = view.buffer();
-        let Some(adj) = view.vadjustment() else { return glib::ControlFlow::Break };
-        if mark.is_deleted()
-            || touched.get() != seen
-            || buffer.char_count() != chars
-            || buffer.iter_at_mark(&mark).offset() != offset
+        let adj = view.vadjustment();
+        if adj.is_none()
+            || mark.is_deleted()
+            || hold.epoch.get() != epoch
+            || touched.iter().any(|(t, seen)| t.get() != *seen)
             || glib::monotonic_time() > until
         {
+            if hold.epoch.get() == epoch {
+                hold.live.set(false);
+            }
+            on_end();
             return glib::ControlFlow::Break;
         }
-        if (adj.upper() - upper.get()).abs() > 0.5 {
-            upper.set(adj.upper());
-            still.set(0);
+        let y = view.iter_location(&view.buffer().iter_at_mark(&mark)).y();
+        let now = (adj.map_or(0.0, |a| a.upper()), y);
+        let (upper, last_y) = aimed.get();
+        if (now.0 - upper).abs() > 0.5 || now.1 != last_y {
+            aimed.set(now);
             view.scroll_to_mark(&mark, 0.0, true, 0.0, 0.0);
-        } else {
-            still.set(still.get() + 1);
         }
-        if still.get() < 10 { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+        glib::ControlFlow::Continue
     });
+}
+
+/// The display line at the top edge of `view` (start, end): the first one
+/// whose bottom is below the edge, so a long wrapped paragraph half
+/// scrolled off counts from the line actually showing, not its start. By
+/// y, not `iter_at_location`: the view's top-left corner is in the left
+/// margin, which GTK reports as not over text (None).
+fn top_display_line(view: &gtk4::TextView) -> (gtk4::TextIter, gtk4::TextIter) {
+    let top = view.visible_rect().y();
+    let (mut iter, _) = view.line_at_y(top);
+    loop {
+        let rect = view.iter_location(&iter);
+        if rect.y() + rect.height() > top {
+            break;
+        }
+        let mut next = iter;
+        if !view.forward_display_line(&mut next) || next.line() != iter.line() {
+            break;
+        }
+        iter = next;
+    }
+    let mut end = iter;
+    if !end.ends_line() {
+        view.forward_display_line_end(&mut end);
+    }
+    (iter, end)
 }
 
 /// A counter bumped by every scroll, key press, button press or touch that
@@ -1112,6 +1168,8 @@ impl App {
             preview_leads_until: Cell::new(0),
             editor_touched,
             preview_touched,
+            editor_hold: Rc::default(),
+            preview_hold: Rc::default(),
             remote_policy: Cell::new(RemotePolicy::from_str(&settings.remote_images)),
             doc_allows_remote: Cell::new(false),
             color_scheme: Cell::new(ColorScheme::from_str(&settings.color_scheme)),
@@ -3674,17 +3732,17 @@ impl App {
         // of its own would fight that. In view mode it is the other way
         // round, so the editor's restore must not drag the preview along.
         let restore_top = restore_top.filter(|_| self.view_mode.get() || !self.follow_cursor.get());
-        if restore_top.is_some() {
-            self.preview_leads_until.set(glib::monotonic_time() + HOLD_SCROLL_MAX_US);
-        }
+        // A table row by its recorded row (padded columns defeat the char
+        // map), anything else through the map.
         let restore_iter = restore_top
-            .and_then(|top| self.preview_map.borrow().preview_offset(top))
+            .and_then(|top| {
+                let row = self.preview_table_rows.borrow().iter()
+                    .find(|r| r.source == Some(top) && !r.separator)
+                    .map(|r| r.start);
+                row.or_else(|| self.preview_map.borrow().preview_offset(top))
+            })
             .filter(|&offset| offset > 0)
-            .map(|offset| {
-                let mut iter = live.iter_at_offset(offset);
-                iter.set_line_offset(0);
-                iter
-            });
+            .map(|offset| live.iter_at_offset(offset));
         if let Some(iter) = restore_iter {
             // A remembered spot in a freshly loaded document: the layout is
             // not validated yet, so this has to be a queued mark scroll.
@@ -3692,7 +3750,27 @@ impl App {
                 adj.set_value(adj.lower());
             }
             let mark = self.preview_scroll_mark(&iter);
-            hold_mark_scroll(&self.preview, &mark, &self.preview_touched);
+            // The preview leads while it settles, and only that long: the
+            // first touch in either view ends both.
+            let leads = glib::monotonic_time() + HOLD_SCROLL_MAX_US;
+            self.preview_leads_until.set(leads);
+            let app = Rc::downgrade(self);
+            hold_mark_scroll(
+                &self.preview,
+                &mark,
+                &[&self.preview_touched, &self.editor_touched],
+                &self.preview_hold,
+                move || {
+                    if let Some(app) = app.upgrade() {
+                        if app.preview_leads_until.get() == leads {
+                            app.preview_leads_until.set(0);
+                        }
+                    }
+                },
+            );
+        } else if self.preview_hold.live.get() {
+            // A re-render (a thumbnail landing) while the restore holds:
+            // it is already keeping the spot, a value hold would fight it.
         } else if let Some(adj) = adj {
             adj.set_value(restore);
             // Hold the position through the relayout: height revalidation can
@@ -3727,6 +3805,7 @@ impl App {
 
     /// The (single) mark used for programmatic preview scrolling.
     fn preview_scroll_mark(&self, iter: &gtk4::TextIter) -> gtk4::TextMark {
+        self.preview_hold.cancel();
         let buffer = self.preview.buffer();
         match buffer.mark("scroll-target") {
             Some(mark) => {
@@ -5384,19 +5463,45 @@ impl App {
             return;
         };
         doc.cursor = self.buffer.iter_at_mark(&self.buffer.get_insert()).offset();
-        // By y, not `iter_at_location`: the view's top-left corner is in
-        // the left margin, which GTK reports as not over text (None), so the
-        // position was never recorded.
         if self.editor.is_mapped() {
-            let (iter, _) = self.editor.line_at_y(self.editor.visible_rect().y());
-            doc.editor_top = iter.offset();
+            doc.editor_top = top_display_line(&self.editor).0.offset();
         }
         if self.preview.is_mapped() {
-            let (iter, _) = self.preview.line_at_y(self.preview.visible_rect().y());
-            if let Some(top) = self.preview_map.borrow().source_offset(iter.offset()) {
+            if let Some(top) = self.preview_top_source() {
                 doc.preview_top = top;
             }
         }
+    }
+
+    /// The source char offset behind the preview's top display line, or the
+    /// first mapped one below it (a blank line has none). By `source_span`,
+    /// not `source_offset`, which at a heading's `▾ ` or a bullet borrows
+    /// the block above and came back one block too high; table rows by
+    /// their recorded row.
+    fn preview_top_source(&self) -> Option<i32> {
+        let (mut start, mut end) = top_display_line(&self.preview);
+        for _ in 0..50 {
+            let (a, b) = (start.offset(), end.offset());
+            let row = self.preview_table_rows.borrow().iter()
+                .find(|r| r.start <= a && a <= r.end)
+                .map(|r| r.source);
+            let found = match row {
+                Some(source) => source,
+                None if a < b => self.preview_map.borrow().source_span(a, b).map(|(s, _)| s),
+                None => None,
+            };
+            if found.is_some() {
+                return found;
+            }
+            if !self.preview.forward_display_line(&mut start) {
+                return None;
+            }
+            end = start;
+            if !end.ends_line() {
+                self.preview.forward_display_line_end(&mut end);
+            }
+        }
+        None
     }
 
     /// Open a link destination with the system default application.
@@ -5791,6 +5896,8 @@ impl App {
         // Still the outgoing document's source and views.
         self.remember_position();
         self.doc_gen.set(self.doc_gen.get().wrapping_add(1));
+        self.editor_hold.cancel();
+        self.preview_hold.cancel();
         self.loading.set(true);
         // Toggling undo off clears the history of the previous document.
         self.buffer.set_enable_undo(false);
@@ -5866,8 +5973,8 @@ impl App {
         self.buffer.place_cursor(&self.buffer.iter_at_offset(cursor.clamp(0, total)));
         self.loading.set(false);
         if editor_top > 0 && editor_top < total {
-            let mut iter = self.buffer.iter_at_offset(editor_top);
-            iter.set_line_offset(0);
+            // A display line start, so a wrapped paragraph resumes mid-way.
+            let iter = self.buffer.iter_at_offset(editor_top);
             let mark = match self.buffer.mark("restore-top") {
                 Some(mark) => {
                     self.buffer.move_mark(&mark, &iter);
@@ -5875,7 +5982,7 @@ impl App {
                 }
                 None => self.buffer.create_mark(Some("restore-top"), &iter, true),
             };
-            hold_mark_scroll(&self.editor, &mark, &self.editor_touched);
+            hold_mark_scroll(&self.editor, &mark, &[&self.editor_touched], &self.editor_hold, || {});
         }
         self.restore_preview_top.set((preview_top > 0).then_some(preview_top));
     }

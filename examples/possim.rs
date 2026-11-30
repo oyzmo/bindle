@@ -57,17 +57,21 @@ fn view(app: &adw::Application, editable: bool) -> gtk4::TextView {
         .expect("no text view")
 }
 
-/// The text of the first visible line of `tv`.
+/// The text of the first visible display line of `tv` (the first one
+/// whose bottom is below the top edge, skipping blank lines), so a long
+/// wrapped paragraph is checked to the line, not by its start.
 fn top_line(tv: &gtk4::TextView) -> String {
-    let rect = tv.visible_rect();
-    let (mut start, _) = tv.line_at_y(rect.y() + 2);
+    let top = tv.visible_rect().y();
+    let (mut start, _) = tv.line_at_y(top);
     loop {
+        let rect = tv.iter_location(&start);
         let mut end = start;
         if !end.ends_line() {
-            end.forward_to_line_end();
+            tv.forward_display_line_end(&mut end);
         }
         let line = start.buffer().text(&start, &end, false).trim().to_string();
-        if !line.is_empty() || !start.forward_line() {
+        let showing = rect.y() + rect.height() > top;
+        if (showing && !line.is_empty()) || !tv.forward_display_line(&mut start) {
             return line;
         }
     }
@@ -97,12 +101,36 @@ fn doc(dir: &Path, name: &str) -> PathBuf {
     p
 }
 
+/// Paragraphs of numbered words, long enough to wrap over many lines.
+fn long_doc(dir: &Path, name: &str) -> PathBuf {
+    let mut s = String::new();
+    for i in 1..=40 {
+        s.push_str(&format!("## {name} {i}\n\n"));
+        let words: Vec<String> = (1..=400).map(|w| format!("p{i}w{w}")).collect();
+        s.push_str(&words.join(" "));
+        s.push_str("\n\n");
+    }
+    let p = dir.join(format!("{name}.md"));
+    fs::write(&p, s).unwrap();
+    p
+}
+
 fn scroll_to(tv: &gtk4::TextView, frac: f64) {
     let adj = tv.vadjustment().unwrap();
     adj.set_value(adj.lower() + frac * (adj.upper() - adj.page_size() - adj.lower()));
 }
 
-async fn case(app: &adw::Application, label: &str, a: &Path, b: &Path, view_mode: bool, editor_at: f64) -> u32 {
+/// `aim`: put the line holding this text at the top instead of scrolling
+/// to 60 %.
+async fn case(
+    app: &adw::Application,
+    label: &str,
+    a: &Path,
+    b: &Path,
+    view_mode: bool,
+    editor_at: f64,
+    aim: Option<&str>,
+) -> u32 {
     open(app, a);
     sleep(1200).await;
     if editor_at > 0.0 {
@@ -116,7 +144,17 @@ async fn case(app: &adw::Application, label: &str, a: &Path, b: &Path, view_mode
         sleep(600).await;
     }
     let main = view(app, !view_mode);
-    scroll_to(&main, 0.6);
+    match aim {
+        Some(text) => {
+            let buffer = main.buffer();
+            let (found, _) = buffer.start_iter().forward_search(text, gtk4::TextSearchFlags::empty(), None)
+                .expect("aim text not in view");
+            let mut iter = found;
+            iter.set_line_offset(0);
+            main.scroll_to_iter(&mut iter, 0.0, true, 0.0, 0.0);
+        }
+        None => scroll_to(&main, 0.6),
+    }
     sleep(600).await;
     let before = top_line(&main);
     open(app, b);
@@ -147,8 +185,12 @@ async fn run(app: &adw::Application) -> u32 {
     let c = doc(&dir, "Gamma");
     let d = doc(&dir, "Delta");
     let mut fails = 0;
-    fails += case(app, "preview main (view mode)", &a, &b, true, 0.0).await;
-    fails += case(app, "editor main (edit mode)", &c, &b, false, 0.0).await;
-    fails += case(app, "preview main, sidebar editor elsewhere", &d, &b, true, 0.2).await;
+    let e = doc(&dir, "Epsilon");
+    let f = long_doc(&dir, "Zeta");
+    fails += case(app, "preview main (view mode)", &a, &b, true, 0.0, None).await;
+    fails += case(app, "editor main (edit mode)", &c, &b, false, 0.0, None).await;
+    fails += case(app, "preview main, sidebar editor elsewhere", &d, &b, true, 0.2, None).await;
+    fails += case(app, "preview main, heading at the top", &e, &b, true, 0.0, Some("Epsilon section 120")).await;
+    fails += case(app, "editor main, inside a wrapped paragraph", &f, &b, false, 0.0, None).await;
     fails
 }
