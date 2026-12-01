@@ -4540,6 +4540,12 @@ impl App {
                 }
             }
             FileItem::Folder(t) => Place::Into(*t),
+            // Folders always show above files, so a folder dropped beside a
+            // file would jump away from where the line showed: it goes into
+            // that file's folder instead (the row shows a fill, not a line).
+            FileItem::File(t) if matches!(dragged, FileItem::Folder(_)) => {
+                Place::Into(self.collections.borrow().parent(*t)?)
+            }
             FileItem::File(t) => {
                 if frac < 0.5 { Place::Before(*t) } else { Place::After(*t) }
             }
@@ -4748,12 +4754,13 @@ impl App {
             mi
         };
         match &item {
-            None | Some(FileItem::Header) => {
+            None => {
                 menu.append(Some("New _Folder…"), Some("win.files-new-folder"));
                 if !tree.is_empty() {
                     menu.append(Some("Sort _Alphabetically"), Some("win.files-sort"));
                 }
             }
+            Some(FileItem::Header) => menu.append(Some("New _Folder…"), Some("win.files-new-folder")),
             Some(FileItem::Folder(_)) => {
                 menu.append(Some("New _Subfolder…"), Some("win.files-new-folder"));
                 menu.append(Some("_Rename…"), Some("win.files-rename-folder"));
@@ -4822,8 +4829,23 @@ impl App {
                     Some(FileItem::Folder(id)) => Some(id),
                     _ => None,
                 };
-                s.collections.borrow_mut().sort(folder);
+                let before = s.collections.borrow_mut().sort(folder);
+                let sorted = s.collections.borrow().folders.clone();
                 s.collections_changed();
+                let toast = adw::Toast::new("Sorted alphabetically");
+                toast.set_button_label(Some("Undo"));
+                let weak = Rc::downgrade(s);
+                toast.connect_button_clicked(move |_| {
+                    let Some(s) = weak.upgrade() else { return };
+                    s.sync_expanded();
+                    let done = s.collections.borrow_mut().undo_sort(before.clone(), &sorted);
+                    if done {
+                        s.collections_changed();
+                    } else {
+                        s.toast("The folders changed since sorting, so it wasn't undone");
+                    }
+                });
+                s.toasts.add_toast(toast);
             })),
             ("files-delete-folder", Box::new(move |s| {
                 let Some(FileItem::Folder(id)) = target(s) else { return };

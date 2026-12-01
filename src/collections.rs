@@ -256,9 +256,10 @@ impl Tree {
     }
 
     /// Sort alphabetically — the folder `id` and everything under it, or
-    /// with None the whole tree. Pinned files keep leading, now in name
-    /// order among themselves.
-    pub fn sort(&mut self, id: Option<u64>) {
+    /// with None the whole tree. Pinned files keep their pin order.
+    /// Returns the order from before, for `undo_sort`.
+    pub fn sort(&mut self, id: Option<u64>) -> Vec<Node> {
+        let before = self.folders.clone();
         match id {
             None => sort_nodes(&mut self.folders),
             Some(id) => {
@@ -267,6 +268,19 @@ impl Tree {
                 }
             }
         }
+        before
+    }
+
+    /// Put back the order `sort` returned, if nothing has moved since it
+    /// left the tree as `sorted` (folders opened or closed meanwhile stay
+    /// that way). False when something changed, so nothing is undone.
+    pub fn undo_sort(&mut self, mut before: Vec<Node>, sorted: &[Node]) -> bool {
+        if !same_order(&self.folders, sorted) {
+            return false;
+        }
+        carry_expanded(&self.folders, &mut before);
+        self.folders = before;
+        true
     }
 
     pub fn rename(&mut self, id: u64, name: &str) {
@@ -433,25 +447,104 @@ pub fn display(children: &[Node]) -> Vec<&Node> {
     folders.chain(pinned).chain(files).collect()
 }
 
-/// Case-insensitive sort key: a folder's name, a file's file name.
-fn sort_key(n: &Node) -> (String, String) {
-    let name = match n {
+/// One run of a name for sorting: digits compare by value (length first,
+/// leading zeros dropped), so `note2` comes before `note10`; text compares
+/// case-insensitively. Number runs sort before text runs, as in Files.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Chunk {
+    Num(usize, String),
+    Text(String),
+}
+
+fn natural_key(name: &str) -> (Vec<Chunk>, String) {
+    let mut chunks = Vec::new();
+    let mut run = String::new();
+    let mut digits = false;
+    let flush = |run: &mut String, digits: bool, chunks: &mut Vec<Chunk>| {
+        if run.is_empty() {
+            return;
+        }
+        if digits {
+            let n = run.trim_start_matches('0').to_string();
+            chunks.push(Chunk::Num(n.len(), n));
+        } else {
+            chunks.push(Chunk::Text(run.to_lowercase()));
+        }
+        run.clear();
+    };
+    for c in name.chars() {
+        let d = c.is_ascii_digit();
+        if d != digits {
+            flush(&mut run, digits, &mut chunks);
+            digits = d;
+        }
+        run.push(c);
+    }
+    flush(&mut run, digits, &mut chunks);
+    (chunks, name.to_string())
+}
+
+/// A folder's name, a file's file name.
+fn sort_name(n: &Node) -> String {
+    match n {
         Node::Folder(f) => f.name.clone(),
         Node::File(f) => f.path.file_name().map_or_else(
             || f.path.display().to_string(),
             |s| s.to_string_lossy().into_owned(),
         ),
-    };
-    (name.to_lowercase(), name)
+    }
 }
 
-fn sort_nodes(nodes: &mut [Node]) {
-    nodes.sort_by_cached_key(sort_key);
-    for n in nodes {
+/// Sorts `nodes` and every folder under it: folders by name, then the
+/// pinned files in their pin order, then the other files by name.
+fn sort_nodes(nodes: &mut Vec<Node>) {
+    let all = std::mem::take(nodes);
+    let (mut folders, files): (Vec<Node>, Vec<Node>) =
+        all.into_iter().partition(|n| matches!(n, Node::Folder(_)));
+    let (pinned, mut rest): (Vec<Node>, Vec<Node>) = files.into_iter().partition(is_pinned);
+    folders.sort_by_cached_key(|n| natural_key(&sort_name(n)));
+    rest.sort_by_cached_key(|n| natural_key(&sort_name(n)));
+    for n in &mut folders {
         if let Node::Folder(f) = n {
             sort_nodes(&mut f.children);
         }
     }
+    nodes.extend(folders.into_iter().chain(pinned).chain(rest));
+}
+
+/// `a` and `b` hold the same nodes in the same order. Which folders are
+/// open doesn't count.
+fn same_order(a: &[Node], b: &[Node]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| match (x, y) {
+            (Node::Folder(x), Node::Folder(y)) => {
+                x.id == y.id && x.name == y.name && same_order(&x.children, &y.children)
+            }
+            (Node::File(x), Node::File(y)) => x == y,
+            _ => false,
+        })
+}
+
+/// Copy the open/closed state of every folder in `from` onto the folder
+/// with the same id in `to`.
+fn carry_expanded(from: &[Node], to: &mut [Node]) {
+    let mut open = std::collections::HashMap::new();
+    walk(from, &mut |n| {
+        if let Node::Folder(f) = n {
+            open.insert(f.id, f.expanded);
+        }
+    });
+    fn go(nodes: &mut [Node], open: &std::collections::HashMap<u64, bool>) {
+        for n in nodes {
+            if let Node::Folder(f) = n {
+                if let Some(e) = open.get(&f.id) {
+                    f.expanded = *e;
+                }
+                go(&mut f.children, open);
+            }
+        }
+    }
+    go(to, &open);
 }
 
 /// Cap the recent history at `max` documents, not counting the ones `kept`
@@ -635,6 +728,36 @@ mod tests {
         assert_eq!(names(&t, &t.folder(drafts).unwrap().children), ["b", "Q", "/b.md"]);
         t.sort(None);
         assert_eq!(names(&t, &t.folders), ["alpha", "Home", "Work"]);
+    }
+
+    #[test]
+    fn sort_keeps_pin_order_and_counts_numbers_by_value() {
+        let (mut t, work, _, _) = sample();
+        for f in ["/n10.md", "/n2.md", "/z.md", "/m.md"] {
+            t.place_file(&p(f), false, Place::Into(work));
+        }
+        t.set_pinned(t.file_id(&p("/z.md")).unwrap(), true);
+        t.set_pinned(t.file_id(&p("/m.md")).unwrap(), true);
+        t.sort(Some(work));
+        let kids = &t.folder(work).unwrap().children;
+        assert_eq!(names(&t, kids), ["Drafts", "/z.md", "/m.md", "/a.md", "/n2.md", "/n10.md"]);
+    }
+
+    #[test]
+    fn undo_sort_restores_unless_something_moved() {
+        let (mut t, work, drafts, home) = sample();
+        let before = t.sort(None);
+        let sorted = t.folders.clone();
+        t.set_expanded(drafts, false);
+        assert!(t.undo_sort(before, &sorted));
+        assert_eq!(names(&t, &t.folders), ["Work", "Home"]);
+        assert!(!t.is_expanded(drafts), "the fold made after sorting stays");
+        // A move after the sort: the undo is refused and changes nothing.
+        let before = t.sort(None);
+        let sorted = t.folders.clone();
+        assert!(t.move_node(home, Place::Into(work)));
+        assert!(!t.undo_sort(before, &sorted));
+        assert_eq!(t.parent(home), Some(work));
     }
 
     #[test]

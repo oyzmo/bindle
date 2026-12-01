@@ -46,11 +46,12 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.45.0" date="2026-12-01">
+    <release version="1.45.1" date="2026-12-01">
       <description>
         <ul>
           <li>Strikethrough is now shown in the editor too, and bold, strikethrough and code inside table cells keep their formatting in the preview</li>
           <li>Files panel: folders always come first inside a folder, and right-click offers Sort Alphabetically (a folder sorts just that folder; empty space sorts all)</li>
+          <li>Sorting keeps pinned files in pin order, puts note2 before note10, and can be undone from its notification</li>
         </ul>
       </description>
     </release>
