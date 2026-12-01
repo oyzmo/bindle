@@ -255,6 +255,20 @@ impl Tree {
         Some(id)
     }
 
+    /// Sort alphabetically — the folder `id` and everything under it, or
+    /// with None the whole tree. Pinned files keep leading, now in name
+    /// order among themselves.
+    pub fn sort(&mut self, id: Option<u64>) {
+        match id {
+            None => sort_nodes(&mut self.folders),
+            Some(id) => {
+                if let Some(Node::Folder(f)) = self.node_mut(id) {
+                    sort_nodes(&mut f.children);
+                }
+            }
+        }
+    }
+
     pub fn rename(&mut self, id: u64, name: &str) {
         if let Some(Node::Folder(f)) = self.node_mut(id) {
             f.name = name.trim().to_string();
@@ -410,13 +424,34 @@ impl Tree {
     }
 }
 
-/// A folder's children in display order: pinned files (pin order), then
-/// subfolders, then the other files — each group in stored order.
+/// A folder's children in display order: subfolders, then pinned files
+/// (pin order), then the other files — each group in stored order.
 pub fn display(children: &[Node]) -> Vec<&Node> {
-    let pinned = children.iter().filter(|n| is_pinned(n));
     let folders = children.iter().filter(|n| matches!(n, Node::Folder(_)));
+    let pinned = children.iter().filter(|n| is_pinned(n));
     let files = children.iter().filter(|n| matches!(n, Node::File(f) if !f.pinned));
-    pinned.chain(folders).chain(files).collect()
+    folders.chain(pinned).chain(files).collect()
+}
+
+/// Case-insensitive sort key: a folder's name, a file's file name.
+fn sort_key(n: &Node) -> (String, String) {
+    let name = match n {
+        Node::Folder(f) => f.name.clone(),
+        Node::File(f) => f.path.file_name().map_or_else(
+            || f.path.display().to_string(),
+            |s| s.to_string_lossy().into_owned(),
+        ),
+    };
+    (name.to_lowercase(), name)
+}
+
+fn sort_nodes(nodes: &mut [Node]) {
+    nodes.sort_by_cached_key(sort_key);
+    for n in nodes {
+        if let Node::Folder(f) = n {
+            sort_nodes(&mut f.children);
+        }
+    }
 }
 
 /// Cap the recent history at `max` documents, not counting the ones `kept`
@@ -570,17 +605,36 @@ mod tests {
     }
 
     #[test]
-    fn display_puts_pins_then_folders_then_files() {
+    fn display_puts_folders_then_pins_then_files() {
         let (mut t, work, _, _) = sample();
         t.place_file(&p("/c.md"), false, Place::Into(work));
         t.place_file(&p("/d.md"), false, Place::Into(work));
         t.set_pinned(t.file_id(&p("/d.md")).unwrap(), true);
         t.set_pinned(t.file_id(&p("/c.md")).unwrap(), true);
         let kids = &t.folder(work).unwrap().children;
-        assert_eq!(names(&t, kids), ["/d.md", "/c.md", "Drafts", "/a.md"]);
+        assert_eq!(names(&t, kids), ["Drafts", "/d.md", "/c.md", "/a.md"]);
         t.set_pinned(t.file_id(&p("/d.md")).unwrap(), false);
         let kids = &t.folder(work).unwrap().children;
-        assert_eq!(names(&t, kids), ["/c.md", "Drafts", "/d.md", "/a.md"]);
+        assert_eq!(names(&t, kids), ["Drafts", "/c.md", "/d.md", "/a.md"]);
+    }
+
+    #[test]
+    fn sort_orders_one_folder_or_the_whole_tree() {
+        let (mut t, work, drafts, _) = sample();
+        t.add_folder(None, "alpha");
+        t.add_folder(Some(work), "Zed");
+        t.add_folder(Some(drafts), "Q");
+        t.add_folder(Some(drafts), "b");
+        t.place_file(&p("/x/C.md"), false, Place::Into(work));
+        t.place_file(&p("/y/B.md"), false, Place::Into(work));
+        // One folder: its subtree only, the root stays as it was.
+        t.sort(Some(work));
+        assert_eq!(names(&t, &t.folders), ["Work", "Home", "alpha"]);
+        let kids = &t.folder(work).unwrap().children;
+        assert_eq!(names(&t, kids), ["Drafts", "Zed", "/a.md", "/y/B.md", "/x/C.md"]);
+        assert_eq!(names(&t, &t.folder(drafts).unwrap().children), ["b", "Q", "/b.md"]);
+        t.sort(None);
+        assert_eq!(names(&t, &t.folders), ["alpha", "Home", "Work"]);
     }
 
     #[test]

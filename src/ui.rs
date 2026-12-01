@@ -4748,10 +4748,16 @@ impl App {
             mi
         };
         match &item {
-            None | Some(FileItem::Header) => menu.append(Some("New _Folder…"), Some("win.files-new-folder")),
+            None | Some(FileItem::Header) => {
+                menu.append(Some("New _Folder…"), Some("win.files-new-folder"));
+                if !tree.is_empty() {
+                    menu.append(Some("Sort _Alphabetically"), Some("win.files-sort"));
+                }
+            }
             Some(FileItem::Folder(_)) => {
                 menu.append(Some("New _Subfolder…"), Some("win.files-new-folder"));
                 menu.append(Some("_Rename…"), Some("win.files-rename-folder"));
+                menu.append(Some("Sort _Alphabetically"), Some("win.files-sort"));
                 menu.append(Some("_Delete Folder"), Some("win.files-delete-folder"));
             }
             Some(FileItem::Recent(path)) => {
@@ -4797,7 +4803,7 @@ impl App {
     /// New Folder button. They act on `files_menu_target`.
     fn register_files_actions(self: &Rc<Self>) {
         let target = |s: &App| s.files_menu_target.borrow().clone();
-        let simple: [(&str, Box<dyn Fn(&Rc<App>)>); 6] = [
+        let simple: [(&str, Box<dyn Fn(&Rc<App>)>); 7] = [
             ("files-new-folder-root", Box::new(|s| {
                 s.files_menu_target.replace(None);
                 s.new_folder_dialog();
@@ -4810,6 +4816,14 @@ impl App {
                     s.collections.borrow_mut().rename(id, &name);
                     s.collections_changed();
                 });
+            })),
+            ("files-sort", Box::new(move |s| {
+                let folder = match target(s) {
+                    Some(FileItem::Folder(id)) => Some(id),
+                    _ => None,
+                };
+                s.collections.borrow_mut().sort(folder);
+                s.collections_changed();
             })),
             ("files-delete-folder", Box::new(move |s| {
                 let Some(FileItem::Folder(id)) = target(s) else { return };
