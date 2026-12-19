@@ -81,6 +81,34 @@ pub fn is_pack(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("textpack"))
 }
 
+/// Where a TextPack the save dialog named should actually go. A dialog that
+/// takes the file for a zip turns `notes.textpack` into `notes.textpack.zip`,
+/// which then opens in the archive manager and not as a pack here; a name
+/// without the extension gets it. The `.zip` is kept only when dropping it
+/// would land on a file that exists, which the dialog never asked about.
+pub fn pack_dest(path: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    if is_pack(path) {
+        return path.to_path_buf();
+    }
+    let ext_is = |p: &Path, ext: &str| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
+    if ext_is(path, "zip") {
+        let stripped = path.with_extension("");
+        if is_pack(&stripped) && !exists(&stripped) {
+            return stripped;
+        }
+        return path.to_path_buf();
+    }
+    if path.extension().is_none() {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(".textpack");
+        let named = PathBuf::from(name);
+        if !exists(&named) {
+            return named;
+        }
+    }
+    path.to_path_buf()
+}
+
 /// The text file's possible names, in order of preference.
 const TEXT_NAMES: [&str; 3] = ["text.md", "text.markdown", "text.txt"];
 
@@ -730,6 +758,26 @@ pub fn rewrite_asset_dests(markdown: &str, renames: &[(String, String)]) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pack_keeps_its_own_extension() {
+        let none = |_: &Path| false;
+        let dest = |p: &str| pack_dest(Path::new(p), none);
+        assert_eq!(dest("/d/notes.textpack"), Path::new("/d/notes.textpack"));
+        assert_eq!(dest("/d/notes.textpack.zip"), Path::new("/d/notes.textpack"));
+        assert_eq!(dest("/d/notes.TextPack.ZIP"), Path::new("/d/notes.TextPack"));
+        assert_eq!(dest("/d/notes"), Path::new("/d/notes.textpack"));
+        // Something the user chose on purpose stays as typed.
+        assert_eq!(dest("/d/notes.zip"), Path::new("/d/notes.zip"));
+        assert_eq!(dest("/d/notes.md"), Path::new("/d/notes.md"));
+        // Never onto a file the dialog didn't ask to overwrite.
+        let taken = |p: &Path| p.ends_with("notes.textpack");
+        assert_eq!(
+            pack_dest(Path::new("/d/notes.textpack.zip"), taken),
+            Path::new("/d/notes.textpack.zip")
+        );
+        assert_eq!(pack_dest(Path::new("/d/notes"), taken), Path::new("/d/notes"));
+    }
 
     #[test]
     fn pasted_images_carry_the_document_name() {

@@ -6708,13 +6708,25 @@ impl App {
             .container()
             .and_then(|p| p.file_stem().map(|s| s.to_string_lossy().to_string()))
             .unwrap_or_else(|| "Untitled".to_string());
+        // A TextPack filter, matching the MIME type data/*.mime.xml installs:
+        // without one the dialog may take the file for a zip and add ".zip".
+        let filter = gtk4::FileFilter::new();
+        filter.set_name(Some("TextPack"));
+        filter.add_pattern("*.textpack");
+        filter.add_mime_type("application/x-textpack");
+        let filters = gio::ListStore::new::<gtk4::FileFilter>();
+        filters.append(&filter);
         let dialog = gtk4::FileDialog::builder()
             .title(if rebind { "Save as TextPack" } else { "Export as TextPack" })
             .initial_name(format!("{name}.textpack"))
+            .filters(&filters)
+            .default_filter(&filter)
             .build();
         let state = self.clone();
         dialog.save(Some(&self.window), gio::Cancellable::NONE, move |result| {
-            if let Some(path) = state.picked_path(result)
+            // The stat may hang on a dead share, but the dialog just listed
+            // that folder, so it is reachable.
+            if let Some(path) = state.picked_path(result).map(|p| bundle::pack_dest(&p, |p| p.exists()))
                 && let Some((text, info)) = state.export_pack_to(&path)
                 && rebind
             {

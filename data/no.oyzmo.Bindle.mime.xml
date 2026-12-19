@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- TextPack (textbundle.org): a zip holding text.md and its assets.
+     Without this, GNOME sniffs a .textpack as a plain zip and hands it to
+     the archive manager, and the save dialog tacks ".zip" onto the name. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-textpack">
+    <comment>TextPack document</comment>
+    <sub-class-of type="application/zip"/>
+    <generic-icon name="text-x-generic"/>
+    <glob pattern="*.textpack" weight="60"/>
+  </mime-type>
+</mime-info>

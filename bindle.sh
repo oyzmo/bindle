@@ -15,6 +15,8 @@ SYMBOLIC_DIR="$HOME/.local/share/icons/hicolor/symbolic/apps"
 # Same layout the Flatpak uses (/app/share/licenses/$FLATPAK_ID): the GPL
 # licence and the third-party attribution notices must travel with the app.
 LICENSE_DIR="$HOME/.local/share/licenses/$APP_ID"
+# The TextPack MIME type, so .textpack files are not taken for plain zips.
+MIME_DIR="$HOME/.local/share/mime"
 FLATPAK_REF="https://flatpak.oyzmo.no/bindle.flatpakref"
 
 bold() { printf '\033[1m%s\033[0m\n' "$*"; }
@@ -71,6 +73,8 @@ install_app() {
     chmod 644 "$DESKTOP_DIR/$APP_ID.desktop"
     command -v update-desktop-database >/dev/null && update-desktop-database "$DESKTOP_DIR" 2>/dev/null
     command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null
+    install -Dm644 "$SCRIPT_DIR/data/$APP_ID.mime.xml" "$MIME_DIR/packages/$APP_ID.xml"
+    command -v update-mime-database >/dev/null && update-mime-database "$MIME_DIR" 2>/dev/null
     ok "Installed. Find “Bindle” in your app grid (log out/in if it does not appear)."
     echo "  GPL licence and third-party notices: $LICENSE_DIR"
 }
@@ -276,6 +280,10 @@ uninstall_app() {
           "$SYMBOLIC_DIR/$APP_ID-symbolic.svg" \
           "$LICENSE_DIR/LICENSE" "$LICENSE_DIR/THIRD-PARTY.md"
     rmdir "$LICENSE_DIR" 2>/dev/null
+    if [ -f "$MIME_DIR/packages/$APP_ID.xml" ]; then
+        rm -f "$MIME_DIR/packages/$APP_ID.xml"
+        command -v update-mime-database >/dev/null && update-mime-database "$MIME_DIR" 2>/dev/null
+    fi
     command -v update-desktop-database >/dev/null && update-desktop-database "$DESKTOP_DIR" 2>/dev/null
     ok "Removed binary, desktop entry and icon."
     echo "  (Settings in ~/.config/bindle are kept; delete that folder to remove them.)"

@@ -46,6 +46,8 @@ modules:
       - install -Dm644 data/no.oyzmo.Bindle.svg /app/share/icons/hicolor/scalable/apps/no.oyzmo.Bindle.svg
       - install -Dm644 data/no.oyzmo.Bindle-symbolic.svg /app/share/icons/hicolor/symbolic/apps/no.oyzmo.Bindle-symbolic.svg
       - install -Dm644 data/no.oyzmo.Bindle.metainfo.xml /app/share/metainfo/no.oyzmo.Bindle.metainfo.xml
+      # Flatpak exports a MIME package named after the app ID.
+      - install -Dm644 data/no.oyzmo.Bindle.mime.xml /app/share/mime/packages/no.oyzmo.Bindle.xml
       # The GPL licence and the third-party attribution notices ship with the
       # app: the GPL requires the licence to travel with every copy, and the
       # crates compiled in require their own attribution.
