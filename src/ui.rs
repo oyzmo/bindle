@@ -6101,6 +6101,12 @@ impl App {
                         .map(|(text, info, legacy)| (text, DocSource::Pack { path: p.clone(), info }, legacy))
                 } else if odf::is_odt(&p) {
                     odf::import(&p).map(|text| (text, DocSource::Odt { path: p.clone() }, None))
+                } else if bundle::looks_like_zip(&p)
+                    && let Ok((text, info, legacy)) = bundle::open_pack(&p)
+                {
+                    // A pack without the extension (a portal save can't add
+                    // it); any other zip falls through to the text error.
+                    Ok((text, DocSource::Pack { path: p.clone(), info }, legacy))
                 } else {
                     doc::read_text(&p)
                         .map(|(text, legacy)| (text, DocSource::Plain(p.clone()), legacy))
@@ -6726,7 +6732,7 @@ impl App {
         dialog.save(Some(&self.window), gio::Cancellable::NONE, move |result| {
             // The stat may hang on a dead share, but the dialog just listed
             // that folder, so it is reachable.
-            if let Some(path) = state.picked_path(result).map(|p| bundle::pack_dest(&p, |p| p.exists()))
+            if let Some(path) = state.picked_path(result).map(|p| bundle::pack_dest(&p, bundle::is_portal_path(&p), |p| p.exists()))
                 && let Some((text, info)) = state.export_pack_to(&path)
                 && rebind
             {

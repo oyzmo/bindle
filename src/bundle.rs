@@ -83,30 +83,59 @@ pub fn is_pack(path: &Path) -> bool {
 
 /// Where a TextPack the save dialog named should actually go. A dialog that
 /// takes the file for a zip turns `notes.textpack` into `notes.textpack.zip`,
-/// which then opens in the archive manager and not as a pack here; a name
-/// without the extension gets it. The `.zip` is kept only when dropping it
-/// would land on a file that exists, which the dialog never asked about.
-pub fn pack_dest(path: &Path, exists: impl Fn(&Path) -> bool) -> PathBuf {
-    if is_pack(path) {
+/// which then opens in the archive manager and not as a pack here, and any
+/// other name (`notes`, `Minutes 2026.12.19`) would be written as a zip that
+/// opens as nothing at all: the result always ends in `.textpack`. The dialog
+/// asked about overwriting only the name it returned, so a changed name that
+/// is already taken gets a free `name (2).textpack` instead.
+///
+/// `fixed` is for a path the document portal granted (Flatpak, a folder the
+/// sandbox can't see): only that one file may be written, so it is kept as
+/// is, and `looks_like_pack` is what still opens it as a pack.
+pub fn pack_dest(path: &Path, fixed: bool, exists: impl Fn(&Path) -> bool) -> PathBuf {
+    if is_pack(path) || fixed {
         return path.to_path_buf();
     }
     let ext_is = |p: &Path, ext: &str| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
-    if ext_is(path, "zip") {
-        let stripped = path.with_extension("");
-        if is_pack(&stripped) && !exists(&stripped) {
-            return stripped;
-        }
-        return path.to_path_buf();
+    let stripped = path.with_extension("");
+    let base = if ext_is(path, "zip") && is_pack(&stripped) {
+        stripped.with_extension("")
+    } else {
+        path.to_path_buf()
+    };
+    // `base` is the name without the pack extension; keep its own dots.
+    let with = |suffix: &str| {
+        let mut name = base.as_os_str().to_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    // The case the user typed, when the extension was theirs.
+    let ext = if base != path {
+        stripped.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default()
+    } else {
+        "textpack".to_string()
+    };
+    let first = with(&format!(".{ext}"));
+    if !exists(&first) {
+        return first;
     }
-    if path.extension().is_none() {
-        let mut name = path.as_os_str().to_os_string();
-        name.push(".textpack");
-        let named = PathBuf::from(name);
-        if !exists(&named) {
-            return named;
-        }
-    }
-    path.to_path_buf()
+    (2..)
+        .map(|n| with(&format!(" ({n}).{ext}")))
+        .find(|p| !exists(p))
+        .expect("an unbounded range always finds a free name")
+}
+
+/// Whether the document portal handed out this path: a Flatpak save into a
+/// folder the sandbox can't see comes back as `$XDG_RUNTIME_DIR/doc/<id>/name`.
+pub fn is_portal_path(path: &Path) -> bool {
+    path.starts_with(gtk4::glib::user_runtime_dir().join("doc"))
+}
+
+/// A zip that is not named `.textpack`, worth trying as a pack before
+/// reading it as text — a portal save could not give it the extension.
+pub fn looks_like_zip(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"PK\x03\x04"
 }
 
 /// The text file's possible names, in order of preference.
@@ -760,23 +789,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_pack_keeps_its_own_extension() {
+    fn a_pack_always_ends_in_textpack() {
         let none = |_: &Path| false;
-        let dest = |p: &str| pack_dest(Path::new(p), none);
+        let dest = |p: &str| pack_dest(Path::new(p), false, none);
         assert_eq!(dest("/d/notes.textpack"), Path::new("/d/notes.textpack"));
         assert_eq!(dest("/d/notes.textpack.zip"), Path::new("/d/notes.textpack"));
         assert_eq!(dest("/d/notes.TextPack.ZIP"), Path::new("/d/notes.TextPack"));
         assert_eq!(dest("/d/notes"), Path::new("/d/notes.textpack"));
-        // Something the user chose on purpose stays as typed.
-        assert_eq!(dest("/d/notes.zip"), Path::new("/d/notes.zip"));
-        assert_eq!(dest("/d/notes.md"), Path::new("/d/notes.md"));
+        // A dot in the name is not an extension to keep the pack from.
+        assert_eq!(dest("/d/Minutes 2026.12.19"), Path::new("/d/Minutes 2026.12.19.textpack"));
+        assert_eq!(dest("/d/notes.zip"), Path::new("/d/notes.zip.textpack"));
         // Never onto a file the dialog didn't ask to overwrite.
-        let taken = |p: &Path| p.ends_with("notes.textpack");
+        let taken = |p: &Path| p.ends_with("notes.textpack") || p.ends_with("notes (2).textpack");
+        let busy = |p: &str| pack_dest(Path::new(p), false, taken);
+        assert_eq!(busy("/d/notes.textpack.zip"), Path::new("/d/notes (3).textpack"));
+        assert_eq!(busy("/d/notes"), Path::new("/d/notes (3).textpack"));
+        // The dialog did ask about the name it returned.
+        assert_eq!(busy("/d/notes.textpack"), Path::new("/d/notes.textpack"));
+        // A portal grant covers that one file only.
         assert_eq!(
-            pack_dest(Path::new("/d/notes.textpack.zip"), taken),
-            Path::new("/d/notes.textpack.zip")
+            pack_dest(Path::new("/run/user/1000/doc/ab/notes.textpack.zip"), true, none),
+            Path::new("/run/user/1000/doc/ab/notes.textpack.zip")
         );
-        assert_eq!(pack_dest(Path::new("/d/notes"), taken), Path::new("/d/notes"));
+    }
+
+    #[test]
+    fn a_zip_is_sniffed_by_its_magic() {
+        let dir = std::env::temp_dir().join(format!("bindle-zipsniff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let zip = dir.join("Minutes 2026.12.19");
+        std::fs::write(&zip, b"PK\x03\x04rest").unwrap();
+        let text = dir.join("plain");
+        std::fs::write(&text, b"# PK").unwrap();
+        assert!(looks_like_zip(&zip));
+        assert!(!looks_like_zip(&text));
+        assert!(!looks_like_zip(&dir.join("missing")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
