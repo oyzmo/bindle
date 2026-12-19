@@ -6102,10 +6102,11 @@ impl App {
                 } else if odf::is_odt(&p) {
                     odf::import(&p).map(|text| (text, DocSource::Odt { path: p.clone() }, None))
                 } else if bundle::looks_like_zip(&p)
-                    && let Ok((text, info, legacy)) = bundle::open_pack(&p)
+                    && let Ok((text, info, legacy)) = bundle::open_unnamed_pack(&p)
                 {
                     // A pack without the extension (a portal save can't add
-                    // it); any other zip falls through to the text error.
+                    // it); any other zip — even one holding a text.txt —
+                    // falls through to the text error.
                     Ok((text, DocSource::Pack { path: p.clone(), info }, legacy))
                 } else {
                     doc::read_text(&p)

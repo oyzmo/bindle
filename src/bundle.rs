@@ -138,6 +138,20 @@ pub fn looks_like_zip(path: &Path) -> bool {
     File::open(path).and_then(|mut f| f.read_exact(&mut magic)).is_ok() && &magic == b"PK\x03\x04"
 }
 
+/// Open a zip without the `.textpack` name as a pack, but only if it is one:
+/// besides the text file it must carry the spec's `info.json` beside it,
+/// which every pack Bindle writes does. A plain archive that merely holds a
+/// `text.txt` (a backup, a project zip) must not open as a pack, or Save and
+/// Clean Up would rewrite the user's archive.
+pub fn open_unnamed_pack(path: &Path) -> io::Result<(String, PackInfo, Option<String>)> {
+    let opened = open_pack(path)?;
+    let info_json = format!("{}info.json", opened.1.prefix);
+    if !opened.1.entries.contains(&info_json) {
+        return Err(io::Error::other("a zip archive, not a TextPack"));
+    }
+    Ok(opened)
+}
+
 /// The text file's possible names, in order of preference.
 const TEXT_NAMES: [&str; 3] = ["text.md", "text.markdown", "text.txt"];
 
@@ -824,6 +838,21 @@ mod tests {
         assert!(looks_like_zip(&zip));
         assert!(!looks_like_zip(&text));
         assert!(!looks_like_zip(&dir.join("missing")));
+        // Only a zip shaped like a pack opens as one.
+        let write_zip = |name: &str, entries: &[&str]| {
+            let path = dir.join(name);
+            let mut w = ZipWriter::new(File::create(&path).unwrap());
+            for e in entries {
+                w.start_file(*e, SimpleFileOptions::default()).unwrap();
+                w.write_all(b"# hi").unwrap();
+            }
+            w.finish().unwrap();
+            path
+        };
+        let pack = write_zip("notes.v2", &["info.json", "text.md", "assets/a.png"]);
+        assert_eq!(open_unnamed_pack(&pack).unwrap().0, "# hi");
+        let archive = write_zip("backup.zip", &["text.txt", "other.rs"]);
+        assert!(open_unnamed_pack(&archive).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
