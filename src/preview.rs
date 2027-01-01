@@ -335,6 +335,9 @@ pub fn setup_tags(buffer: &gtk4::TextBuffer) {
         .wrap_mode(gtk4::WrapMode::None)
         .build());
     add(gtk4::TextTag::builder().name("dim").build());
+    // Bullets and list numbers, as in the editor. Tabular figures keep a
+    // list's numbers in one column.
+    add(gtk4::TextTag::builder().name("list-marker").weight(700).font_features(MARKER_FEATURES).build());
     // Verbatim rendering of non-markdown documents; the no-wrap variant is
     // for NFO art, which must keep exact line widths.
     add(gtk4::TextTag::builder().name("pre").family("monospace").build());
@@ -345,6 +348,99 @@ pub fn setup_tags(buffer: &gtk4::TextBuffer) {
         .build());
     // Content of collapsed heading sections.
     add(gtk4::TextTag::builder().name("hidden").invisible(true).build());
+}
+
+const MARKER_FEATURES: &str = "tnum=1";
+
+/// Name prefix of the tags that indent list lines; see [`ListLine::tag`].
+const LIST_TAG: &str = "li|";
+
+/// The view's own left margin, and the `quote` tag's: a list tag's margin
+/// replaces both rather than adding to them.
+const VIEW_MARGIN: i32 = 12;
+const QUOTE_MARGIN: i32 = 16;
+
+/// Spaces a nested list is indented by in the preview's text.
+const LIST_STEP: &str = "    ";
+
+/// The tag indenting one line of a list, created on first use.
+///
+/// Its name holds everything the indent is computed from — whether the line
+/// is quoted, the widest marker of each list around it, and the text its
+/// first display line starts with — because the indent is in pixels and has
+/// to follow the font: [`layout_list_tags`] works it out from the name alone.
+fn list_tag(table: &gtk4::TextTagTable, quoted: bool, widest: &[String], lead: &str) -> gtk4::TextTag {
+    // Every digit is as wide as any other, so items share their tags.
+    let lead: String = lead.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
+    let name = format!("{LIST_TAG}{}|{}|{lead}", if quoted { "q" } else { "" }, widest.join("/"));
+    table.lookup(&name).unwrap_or_else(|| {
+        let tag = gtk4::TextTag::new(Some(&name));
+        table.add(&tag);
+        tag
+    })
+}
+
+/// Size the list tags for the font `view` draws with: wrapped lines hang
+/// under their item's text, a nested list starts where that text does, and
+/// numbers line up on their last digit. Call after a render and after a font
+/// change; tags already right are left alone, since setting one re-lays out
+/// every line it covers.
+pub fn layout_list_tags(view: &gtk4::TextView) {
+    let mut widths: HashMap<(String, bool), i32> = HashMap::new();
+    let mut measure = |text: &str, marker: bool| -> i32 {
+        *widths.entry((text.to_string(), marker)).or_insert_with(|| {
+            let layout = view.create_pango_layout(Some(text));
+            if marker {
+                let attrs = pango::AttrList::new();
+                attrs.insert(pango::AttrInt::new_weight(pango::Weight::Bold));
+                attrs.insert(pango::AttrFontFeatures::new(MARKER_FEATURES));
+                layout.set_attributes(Some(&attrs));
+            }
+            layout.pixel_size().0
+        })
+    };
+    let mut tags = Vec::new();
+    view.buffer().tag_table().foreach(|tag| {
+        if let Some(name) = tag.name().filter(|n| n.starts_with(LIST_TAG)) {
+            tags.push((tag.clone(), name.to_string()));
+        }
+    });
+    for (tag, name) in tags {
+        let mut parts = name[LIST_TAG.len()..].splitn(3, '|');
+        let (Some(quote), Some(widest), Some(lead)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        let space = measure(" ", false);
+        let step = measure(LIST_STEP, false);
+        let base = if quote.is_empty() { VIEW_MARGIN } else { QUOTE_MARGIN };
+        // Where the innermost list starts, and where its text does.
+        let (mut start, mut text) = (base, base);
+        for marker in widest.split('/') {
+            let width = measure(marker, true) + space;
+            (start, text) = (text.max(start), text.max(start) + width);
+            // A bullet is narrower than the indent nested text begins with.
+            if start > base && start - base < step {
+                let shift = step - (start - base);
+                (start, text) = (start + shift, text + shift);
+            }
+        }
+        let marker = lead.trim();
+        let mut lead_width = measure(&lead[..lead.len() - lead.trim_start().len()], false);
+        if !marker.is_empty() {
+            lead_width += measure(marker, true) + space;
+        }
+        let margin = (text - lead_width).max(0);
+        let above = if marker.is_empty() { 0 } else { space };
+        if tag.left_margin() != margin || !tag.is_left_margin_set() {
+            tag.set_left_margin(margin);
+        }
+        if tag.indent() != -lead_width || !tag.is_indent_set() {
+            tag.set_indent(-lead_width);
+        }
+        if tag.pixels_above_lines() != above {
+            tag.set_pixels_above_lines(above);
+        }
+    }
 }
 
 /// Point the preview's tinted tags at `colors`.
@@ -362,6 +458,7 @@ pub fn retint(buffer: &gtk4::TextBuffer, colors: &crate::theme::Tags) {
     set("quote", colors.dim);
     set("link", colors.link);
     set("dim", colors.dim);
+    set("list-marker", colors.marker);
     if let Some(tag) = table.lookup("code") {
         let (color, alpha) = colors.code_bg;
         let mut rgba: gtk4::gdk::RGBA = color.parse().unwrap_or(gtk4::gdk::RGBA::new(
@@ -543,6 +640,12 @@ struct Renderer<'a> {
     /// Nothing has been written since the innermost item's marker, so its
     /// first paragraph flows on the marker's line.
     item_fresh: bool,
+    /// Per open list, its widest marker ("10.", "•").
+    widest: Vec<String>,
+    /// Per list still to come, in document order: its item count.
+    list_lens: std::collections::VecDeque<u64>,
+    /// What the list line being written starts with, up to its text.
+    list_lead: String,
     /// Last two characters written, used to manage blank lines between blocks.
     tail: [char; 2],
     /// While Some, inline text is captured into cells instead of the buffer.
@@ -667,6 +770,9 @@ impl<'a> Renderer<'a> {
         } else {
             self.buffer.insert_with_tags_by_name(&mut iter, text, &self.tags);
         }
+        if !self.item_indents.is_empty() && !self.tags.contains(&"table") {
+            self.tag_list_lines(at, text);
+        }
         if let Some((source, exact)) = self.map_src {
             self.map.entries.push(MapEntry {
                 preview: at,
@@ -678,6 +784,30 @@ impl<'a> Renderer<'a> {
         let mut chars = text.chars().rev();
         let last = chars.next().unwrap();
         self.tail = [chars.next().unwrap_or(self.tail[1]), last];
+    }
+
+    /// Indent the list lines `text`, just written at `at`, belongs to. Only
+    /// the line its item's marker is on starts with a lead; after a line
+    /// break the text starts straight away.
+    fn tag_list_lines(&mut self, at: i32, text: &str) {
+        let end = self.buffer.end_iter();
+        let quoted = self.tags.contains(&"quote");
+        let table = self.buffer.tag_table();
+        let mut from = at;
+        if !self.list_lead.is_empty() {
+            let first = text.split_inclusive('\n').next().unwrap_or(text);
+            let to = at + first.chars().count() as i32;
+            let tag = list_tag(&table, quoted, &self.widest, &self.list_lead);
+            self.buffer.apply_tag(&tag, &self.buffer.iter_at_offset(at), &self.buffer.iter_at_offset(to));
+            if first.ends_with('\n') {
+                self.list_lead.clear();
+            }
+            from = to;
+        }
+        if from < end.offset() {
+            let tag = list_tag(&table, quoted, &self.widest, "");
+            self.buffer.apply_tag(&tag, &self.buffer.iter_at_offset(from), &end);
+        }
     }
 
     fn insert_dim(&mut self, text: &str) {
@@ -724,7 +854,31 @@ impl<'a> Renderer<'a> {
             Some((pos.at(if at_end { range.end } else { range.start }), false))
         };
 
-        for (event, range) in Parser::new_ext(markdown, options).into_offset_iter() {
+        // A list's numbers are aligned to its widest one, so its length has
+        // to be known before its first item is written.
+        let events: Vec<_> = Parser::new_ext(markdown, options).into_offset_iter().collect();
+        let mut lens: Vec<u64> = Vec::new();
+        let mut open: Vec<usize> = Vec::new();
+        for (event, _) in &events {
+            match event {
+                Event::Start(Tag::List(_)) => {
+                    open.push(lens.len());
+                    lens.push(0);
+                }
+                Event::Start(Tag::Item) => {
+                    if let Some(&list) = open.last() {
+                        lens[list] += 1;
+                    }
+                }
+                Event::End(TagEnd::List(_)) => {
+                    open.pop();
+                }
+                _ => {}
+            }
+        }
+        self.list_lens = lens.into();
+
+        for (event, range) in events {
             self.map_src = match &event {
                 Event::Text(text) | Event::Code(text) => anchor(&range, Some(text), false),
                 Event::End(_) => anchor(&range, None, true),
@@ -775,6 +929,7 @@ impl<'a> Renderer<'a> {
                 } else if !self.item_fresh {
                     self.block_gap();
                     let indent = self.item_indents.last().cloned().unwrap_or_default();
+                    self.list_lead = indent.clone();
                     self.insert(&indent);
                 }
             }
@@ -819,21 +974,35 @@ impl<'a> Renderer<'a> {
                 if self.lists.is_empty() {
                     self.block_gap();
                 }
+                let len = self.list_lens.pop_front().unwrap_or(0);
+                self.widest.push(match start {
+                    Some(first) => format!("{}.", first + len.saturating_sub(1)),
+                    None => "•".to_string(),
+                });
+                // One width per digit count, so lists share their tags.
+                if let Some(widest) = self.widest.last_mut() {
+                    *widest = widest.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
+                }
                 self.lists.push(start);
             }
             Tag::Item => {
                 self.line_break();
-                let indent = "    ".repeat(self.lists.len().saturating_sub(1));
+                let indent = LIST_STEP.repeat(self.lists.len().saturating_sub(1));
                 let marker = match self.lists.last_mut() {
                     Some(Some(n)) => {
-                        let marker = format!("{indent}{n}. ");
+                        let marker = format!("{n}.");
                         *n += 1;
                         marker
                     }
-                    _ => format!("{indent}• "),
+                    _ => "•".to_string(),
                 };
+                self.list_lead = format!("{indent}{marker} ");
+                self.item_indents.push(" ".repeat(self.list_lead.chars().count()));
+                self.insert(&indent);
+                self.tags.push("list-marker");
                 self.insert(&marker);
-                self.item_indents.push(" ".repeat(marker.chars().count()));
+                self.tags.pop();
+                self.insert(" ");
                 self.item_fresh = true;
             }
             Tag::Emphasis => self.tags.push("italic"),
@@ -924,6 +1093,7 @@ impl<'a> Renderer<'a> {
             }
             TagEnd::List(_) => {
                 self.lists.pop();
+                self.widest.pop();
                 self.line_break();
             }
             TagEnd::Item => {
@@ -1557,6 +1727,9 @@ pub fn render_fitted(
         lists: Vec::new(),
         item_indents: Vec::new(),
         item_fresh: false,
+        widest: Vec::new(),
+        list_lens: Default::default(),
+        list_lead: String::new(),
         tail: ['\n', '\n'],
         table: None,
         in_rendered_image: false,

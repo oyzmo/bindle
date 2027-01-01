@@ -524,3 +524,40 @@ fn table_cells_keep_their_inline_formatting() {
     let src = rendered.source_map.source_offset(at).unwrap() as usize;
     assert!(md.chars().skip(src).collect::<String>().starts_with("gone"));
 }
+
+/// Every list line starts under a tag saying how to indent it: marker lines
+/// by their marker, further lines of an item straight at its text.
+#[test]
+fn list_lines_carry_their_indent() {
+    if gtk4::init().is_err() {
+        eprintln!("no display available, skipping");
+        return;
+    }
+    let view = gtk4::TextView::new();
+    let buffer = view.buffer();
+    preview::setup_tags(&buffer);
+    let md = "9. nine\nsoft\n10. ten\n    - nested\n\nafter\n";
+    preview::render(&buffer, md, None, false, None, None);
+    preview::layout_list_tags(&view);
+    let text = buffer.slice(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
+    assert_eq!(text, "9. nine\nsoft\n10. ten\n    • nested\n\nafter\n");
+
+    let li = |line: i32| {
+        let tags = buffer.iter_at_line(line).unwrap().tags();
+        tags.into_iter().find(|t| t.name().is_some_and(|n| n.starts_with("li|")))
+    };
+    let (nine, soft, ten, nested) = (li(0).unwrap(), li(1).unwrap(), li(2).unwrap(), li(3).unwrap());
+    // The text of all three lines of the outer list starts at one x.
+    let text_x = |t: &gtk4::TextTag| t.left_margin() - t.indent();
+    assert_eq!(text_x(&nine), text_x(&ten));
+    assert_eq!(soft.left_margin(), text_x(&ten));
+    assert_eq!(soft.indent(), 0);
+    // "9." is narrower, so it starts further in: numbers end in one column.
+    assert!(nine.left_margin() > ten.left_margin());
+    assert!(text_x(&nested) > text_x(&ten));
+    assert!(li(5).is_none(), "text after the list is not indented");
+
+    let marker = buffer.tag_table().lookup("list-marker").unwrap();
+    assert!(buffer.iter_at_offset(0).has_tag(&marker));
+    assert!(!buffer.iter_at_offset(3).has_tag(&marker));
+}

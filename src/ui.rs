@@ -3672,6 +3672,8 @@ impl App {
                 }
             }
         }
+        // Before the splice, so new list lines are laid out once.
+        preview::layout_list_tags(&self.preview);
         preview::splice(&live, &scratch);
         {
             let (start, end) = live.bounds();
@@ -7343,6 +7345,7 @@ impl App {
         let state = self.clone();
         glib::idle_add_local_once(move || {
             state.update_gutter();
+            preview::layout_list_tags(&state.preview);
             if images_changed && state.preview_visible() {
                 state.schedule_preview();
             } else {
