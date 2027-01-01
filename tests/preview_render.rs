@@ -668,6 +668,12 @@ fn scripts_in_table_cells_never_read_as_another_value() {
         ("10<sup>2</sup>[^1]", "10² ¹"),
         ("a[^1][^2]", "a¹ ²"),
         ("a[^1]", "a¹"),
+        ("a<sup>[^1]</sup>", "a¹"),
+        ("a<sup>[^1][^2]</sup>", "a¹ ²"),
+        ("10<sup>2</sup><sup>[^1]</sup>", "10² ¹"),
+        ("10<sup>2[^1]</sup>", "10^(2¹)"),
+        ("x<sub>₂</sub><sup>²</sup>", "x₂²"),
+        ("x<sub>²</sub>", "x_(²)"),
         ("x<kbd>A</kbd>", "xA"),
     ];
     for (cell, shown) in cases {

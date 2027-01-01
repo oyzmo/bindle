@@ -570,6 +570,11 @@ impl TableCell {
         if body.is_empty() || (raised && matches!(body, "st" | "nd" | "rd" | "th")) {
             return;
         }
+        // Already small: a footnote number (`<sup>[^1]</sup>`), or typed so.
+        let small_set = if raised { "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻" } else { "₀₁₂₃₄₅₆₇₈₉₊₋" };
+        if body.chars().all(|c| c.is_whitespace() || small_set.contains(c)) {
+            return;
+        }
         let from = start + script.chars().take_while(|c| c.is_whitespace()).count();
         let to = from + body.chars().count();
         let small = script_digits(body, raised);
