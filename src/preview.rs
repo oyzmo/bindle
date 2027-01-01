@@ -654,6 +654,8 @@ struct Renderer<'a> {
     section_seen: HashMap<String, u32>,
     /// Marker offset and level of the heading currently being rendered.
     open_heading: Option<(i32, u8)>,
+    /// Footnote numbers in the open heading: their range and source label.
+    heading_notes: Vec<(i32, i32, String)>,
 }
 
 /// A collapsible heading section in the rendered preview. The marker is
@@ -951,8 +953,13 @@ impl<'a> Renderer<'a> {
                 Event::FootnoteReference(label) => {
                     let n = self.notes.number(&label);
                     self.tags.push("footnote");
+                    let start = self.buffer.end_iter().offset();
                     self.insert(&n.to_string());
                     self.tags.pop();
+                    if self.open_heading.is_some() {
+                        let end = self.buffer.end_iter().offset();
+                        self.heading_notes.push((start, end, label.to_string()));
+                    }
                 }
                 Event::Html(text) | Event::InlineHtml(text) => self.insert_dim(&text),
                 _ => {}
@@ -993,6 +1000,7 @@ impl<'a> Renderer<'a> {
                         HeadingLevel::H6 => 6,
                     };
                     self.open_heading = Some((marker_start, n));
+                    self.heading_notes.clear();
                 }
                 self.tags.push(match level {
                     HeadingLevel::H1 => "h1",
@@ -1148,11 +1156,19 @@ impl<'a> Renderer<'a> {
                     self.line_break();
                     return;
                 };
-                let text_start = self.buffer.iter_at_offset(marker_start + 2);
-                let text = self
-                    .buffer
-                    .text(&text_start, &self.buffer.end_iter(), false)
-                    .to_string();
+                // The key names a footnote by its label: its number changes
+                // whenever a note is added above, which would unfold the section.
+                let slice = |from: i32, to: i32| {
+                    self.buffer.text(&self.buffer.iter_at_offset(from), &self.buffer.iter_at_offset(to), false)
+                };
+                let mut text = String::new();
+                let mut from = marker_start + 2;
+                for (start, end, label) in &self.heading_notes {
+                    text.push_str(&slice(from, *start));
+                    text.push_str(&format!("[^{label}]"));
+                    from = *end;
+                }
+                text.push_str(&slice(from, self.buffer.end_iter().offset()));
                 self.line_break();
                 let content_start = self.buffer.end_iter().offset();
                 let seen = self.section_seen.entry(format!("{level}:{text}")).or_insert(0);
@@ -1877,6 +1893,7 @@ pub fn render_fitted(
         table_cols,
         section_seen: HashMap::new(),
         open_heading: None,
+        heading_notes: Vec::new(),
     };
     renderer.run(markdown);
     let mut sections = renderer.sections;

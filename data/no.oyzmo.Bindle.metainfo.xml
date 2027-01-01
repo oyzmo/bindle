@@ -46,7 +46,7 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.47.2" date="2027-01-01">
+    <release version="1.47.3" date="2027-01-01">
       <description>
         <ul>
           <li>Lists are easier to read in the preview: numbers and bullets stand out, wrapped lines line up under the item's text, and items have a little space between them</li>
@@ -57,6 +57,8 @@
           <li>Task lists show just the checkbox, with finished tasks dimmed; subscript, superscript and key names are shown properly</li>
           <li>Raised and lowered numbers in tables, such as 10⁻⁶, are kept in the preview, PDF and print</li>
           <li>Footnotes whose labels differ only by ı and i are kept apart</li>
+          <li>Footnotes written inside another footnote, or defined twice, keep all their text in ODT export</li>
+          <li>A collapsed section stays collapsed when a footnote is added above it</li>
         </ul>
       </description>
     </release>

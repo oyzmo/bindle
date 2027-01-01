@@ -626,3 +626,20 @@ fn splice_keeps_block_tags_on_images_and_quotes() {
         "> [!TIP]\n> quoted\n\n- [x] a\n- b\n\n```json\necho 1\n```\n",
     );
 }
+
+/// A fold is remembered by the section's key, so a footnote added above must
+/// not change it.
+#[test]
+fn section_keys_ignore_footnote_numbers() {
+    if gtk4::init().is_err() {
+        return;
+    }
+    let key = |intro: &str| {
+        let buffer = gtk4::TextBuffer::new(None);
+        preview::setup_tags(&buffer);
+        let md = format!("{intro}\n\n## Results[^r] *now*\n\n[^r]: R.\n\n[^n]: N.\n");
+        preview::render(&buffer, &md, None, false, None, None).sections[0].key.clone()
+    };
+    assert_eq!(key("Intro"), "2:0:Results[^r] now");
+    assert_eq!(key("Intro[^n]"), key("Intro"));
+}

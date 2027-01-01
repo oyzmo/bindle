@@ -1687,20 +1687,22 @@ impl OdtWriter<'_> {
     fn run(&mut self, markdown: &str) {
         let mut body = Vec::new();
         let mut order = Vec::new();
-        let mut note: Option<(String, Vec<Event<'static>>)> = None;
+        // The definitions being read, innermost last: one can sit in a list or
+        // quote inside another. A label defined twice collects both texts.
+        let mut open: Vec<String> = Vec::new();
         for event in Parser::new_ext(markdown, export::parser_options()) {
             match event {
                 Event::Start(Tag::FootnoteDefinition(label)) => {
-                    note = Some((export::note_key(&label), Vec::new()))
-                },
-                Event::End(TagEnd::FootnoteDefinition) => {
-                    if let Some((label, events)) = note.take() {
-                        order.push(label.clone());
-                        self.notes.entry(label).or_insert(events);
-                    }
+                    let key = export::note_key(&label);
+                    self.notes.entry(key.clone()).or_default();
+                    order.push(key.clone());
+                    open.push(key);
                 }
-                event => match &mut note {
-                    Some((_, events)) => events.push(event.into_static()),
+                Event::End(TagEnd::FootnoteDefinition) => {
+                    open.pop();
+                }
+                event => match open.last().and_then(|key| self.notes.get_mut(key)) {
+                    Some(events) => events.push(event.into_static()),
                     None => body.push(event.into_static()),
                 },
             }
@@ -2208,6 +2210,27 @@ mod tests {
         assert!(back.contains("[^1]: See<sup>a</sup> and<sup>2</sup>.") || back.contains("[^1]: Seea and2."), "{back}");
         assert!(back.contains("[^2]: Last."), "{back}");
         assert_eq!([0, 25, 26, 701, 702].map(letters), ["a", "z", "aa", "zz", "aaa"]);
+    }
+
+    /// A stray closing tag from a split note fails the import.
+    #[test]
+    fn a_note_defined_inside_another_keeps_both_whole() {
+        let md = "A[^a] B[^b].\n\n[^a]: Intro\n\n    - [^b]: inner\n    - two\n\nAfter.\n";
+        let back = round_trip(md, "notelist");
+        assert!(back.starts_with("A[^1] B[^2].\n\nAfter."), "{back}");
+        let (_, notes) = back.split_once("[^1]: ").expect("first note");
+        let (first, second) = notes.split_once("[^2]: ").expect("second note");
+        assert!(first.contains("Intro") && first.contains("two"), "{back}");
+        assert_eq!(second.trim(), "inner", "{back}");
+
+        let back = round_trip("A[^a] B[^b].\n\n[^a]: > [^b]: inner\n", "notequote");
+        assert!(back.starts_with("A[^1] B[^2].") && back.contains("[^2]: inner"), "{back}");
+    }
+
+    #[test]
+    fn a_note_defined_twice_keeps_both_texts() {
+        let back = round_trip("A[^1].\n\n[^1]: First.\n\n[^1]: Second.\n", "notetwice");
+        assert!(back.contains("First.") && back.contains("Second."), "{back}");
     }
 
     #[test]
