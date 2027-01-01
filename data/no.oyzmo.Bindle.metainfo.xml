@@ -46,7 +46,7 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.47.7" date="2027-01-01">
+    <release version="1.47.8" date="2027-01-01">
       <description>
         <ul>
           <li>Lists are easier to read in the preview: numbers and bullets stand out, wrapped lines line up under the item's text, and items have a little space between them</li>
@@ -68,6 +68,7 @@
           <li>Preview tables: raised and lowered text that isn't a whole number is marked, as in 10^(1.5), instead of reading as 101.5</li>
           <li>Opening an ODT: a footnote reference followed directly by a bracket, colon or link stays a footnote</li>
           <li>Typing stays smooth in documents with very large code blocks</li>
+          <li>Preview tables: a footnote number is kept apart from a raised number, plus or minus beside it</li>
         </ul>
       </description>
     </release>

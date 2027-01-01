@@ -545,6 +545,10 @@ impl CharPos<'_> {
     }
 }
 
+/// The characters `script_digits` writes.
+const RAISED: &str = "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻";
+const LOWERED: &str = "₀₁₂₃₄₅₆₇₈₉₊₋";
+
 /// One table cell plus the source anchor of its first text run.
 #[derive(Default)]
 struct TableCell {
@@ -555,6 +559,8 @@ struct TableCell {
     runs: Vec<(usize, Vec<&'static str>)>,
     /// Where each open `<sub>`/`<sup>` started (chars).
     scripts: Vec<usize>,
+    /// Where the last footnote number ended (chars).
+    note_end: Option<usize>,
 }
 
 impl TableCell {
@@ -571,13 +577,20 @@ impl TableCell {
             return;
         }
         // Already small: a footnote number (`<sup>[^1]</sup>`), or typed so.
-        let small_set = if raised { "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻" } else { "₀₁₂₃₄₅₆₇₈₉₊₋" };
+        let small_set = if raised { RAISED } else { LOWERED };
         if body.chars().all(|c| c.is_whitespace() || small_set.contains(c)) {
             return;
         }
         let from = start + script.chars().take_while(|c| c.is_whitespace()).count();
         let to = from + body.chars().count();
-        let small = script_digits(body, raised);
+        let mut small = script_digits(body, raised);
+        // Kept apart from a footnote number before it, as in `insert`.
+        if raised && from == start && self.note_end == Some(start) && let Some(small) = &mut small {
+            small.insert(0, ' ');
+            for (at, _) in &mut self.runs {
+                *at += usize::from(*at >= from);
+            }
+        }
         let marked = small.is_none();
         let new = small.unwrap_or_else(|| format!("{}({body})", if raised { '^' } else { '_' }));
         let text = |part: &[char]| part.iter().collect::<String>();
@@ -780,22 +793,27 @@ impl<'a> Renderer<'a> {
                 let own = &self.tags[table.tag_base.min(self.tags.len())..];
                 // Links stay inert in tables, so they don't get link styling.
                 // Sub- and superscripts are dealt with once they are whole
-                // (`close_script`). A note right after a raised digit is kept
-                // apart from it: 10² with note 1 is not 10²¹.
+                // (`close_script`). A note right beside a raised digit or sign is
+                // kept apart from it: 10² with note 1 is not 10²¹.
                 let note = own.contains(&"footnote").then(|| script_digits(text, true)).flatten();
-                let glued = note.is_some() && cell.text.ends_with(|c| "⁰¹²³⁴⁵⁶⁷⁸⁹".contains(c));
-                let text = &match note {
-                    Some(note) if glued => format!(" {note}"),
-                    Some(note) => note,
-                    None => text.to_string(),
-                };
+                let is_note = note.is_some();
+                let mut text = note.unwrap_or_else(|| text.to_string());
+                let at = cell.text.chars().count();
+                if (is_note || cell.note_end == Some(at))
+                    && cell.text.ends_with(|c| RAISED.contains(c))
+                    && text.starts_with(|c| RAISED.contains(c))
+                {
+                    text.insert(0, ' ');
+                }
                 let tags: Vec<&'static str> =
                     own.iter().copied().filter(|t| !matches!(*t, "link" | "sub" | "sup" | "footnote")).collect();
-                let at = cell.text.chars().count();
                 if cell.runs.last().map(|r| &r.1) != Some(&tags) {
                     cell.runs.push((at, tags));
                 }
-                cell.text.push_str(text);
+                cell.text.push_str(&text);
+                if is_note {
+                    cell.note_end = Some(at + text.chars().count());
+                }
             }
             return;
         }

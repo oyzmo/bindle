@@ -674,12 +674,29 @@ fn scripts_in_table_cells_never_read_as_another_value() {
         ("10<sup>2[^1]</sup>", "10^(2¹)"),
         ("x<sub>₂</sub><sup>²</sup>", "x₂²"),
         ("x<sub>²</sub>", "x_(²)"),
+        ("10<sup>[^1]</sup><sup>2</sup>", "10¹ ²"),
+        ("10[^1]<sup>2</sup>", "10¹ ²"),
+        ("10[^1]<sup>-2</sup> m", "10¹ ⁻² m"),
+        ("10[^1]²", "10¹ ²"),
+        ("10<sup>[^1]<sup>2</sup></sup>", "10¹ ²"),
+        ("10[^1]<sup>[^2]</sup>", "10¹ ²"),
+        ("10[^1]<sup>n</sup>", "10¹^(n)"),
+        ("x[^1]<sub>2</sub>", "x¹₂"),
+        ("10<sup>1</sup><sup>2</sup>", "10¹²"),
+        ("Na<sup>+</sup><sup>[^1]</sup>", "Na⁺ ¹"),
+        ("Ca<sup>2+</sup>[^1]", "Ca²⁺ ¹"),
+        ("Cl<sup>-</sup>[^1]", "Cl⁻ ¹"),
         ("x<kbd>A</kbd>", "xA"),
     ];
     for (cell, shown) in cases {
         let md = format!("| H |\n| - |\n| {cell} |\n\n[^1]: N.\n[^2]: M.\n");
         let (_, text) = rendered_text(&md);
         assert!(text.contains(&format!("─\n{shown}\n")), "{cell}: {text:?}");
+    }
+    let (buffer, text) = rendered_text("| H |\n| - |\n| a[^1]<sup>**2**</sup>~~gone~~ |\n\n[^1]: N.\n");
+    assert!(text.contains("a¹ ²gone"), "{text:?}");
+    for (part, tag, on) in [("²gone", "bold", true), ("²gone", "strike", false), ("gone", "strike", true), ("gone", "bold", false)] {
+        assert_eq!(has_tag(&buffer, &text, part, tag), on, "{part} {tag}");
     }
     // The formatting stays on its own characters, before and after.
     let (buffer, text) = rendered_text("| H |\n| - |\n| a<sup>x**bold**y</sup>~~gone~~ |\n");
