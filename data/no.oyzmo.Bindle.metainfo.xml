@@ -46,7 +46,7 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.47.9" date="2027-01-01">
+    <release version="1.47.10" date="2027-01-01">
       <description>
         <ul>
           <li>Lists are easier to read in the preview: numbers and bullets stand out, wrapped lines line up under the item's text, and items have a little space between them</li>
@@ -73,6 +73,7 @@
           <li>Export as ODT: a stray &lt;sub&gt;, &lt;sup&gt; or &lt;kbd&gt; in a list can no longer make a file that won't open</li>
           <li>Opening ODT: a link with a footnote in it stays a link</li>
           <li>Preview: text after a line in a list no longer sits on the line</li>
+          <li>Export as ODT: repeated footnote numbers side by side, or inside another footnote, no longer read as one number</li>
         </ul>
       </description>
     </release>

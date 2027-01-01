@@ -1883,7 +1883,8 @@ impl OdtWriter<'_> {
 
     fn events(&mut self, events: Vec<Event<'static>>) {
         let marks = export::html_marks(events.iter());
-        for (event, mark) in events.into_iter().zip(marks) {
+        let gaps = export::note_gaps(events.iter(), &marks);
+        for ((event, mark), gap) in events.into_iter().zip(marks).zip(gaps) {
             match mark {
                 // Alt text is collected, not written.
                 Some(_) if self.image.is_some() => {}
@@ -1891,7 +1892,7 @@ impl OdtWriter<'_> {
                 Some(HtmlMark::Open("sup")) => self.span("Sup"),
                 Some(HtmlMark::Open(_)) => self.span("Source_20_Text"),
                 Some(HtmlMark::Close(_)) => self.raw("</text:span>"),
-                None => self.event(event),
+                None => self.event(event, gap),
             }
         }
     }
@@ -1901,13 +1902,18 @@ impl OdtWriter<'_> {
     }
 
     /// A reference to a footnote: the first one carries the note itself,
-    /// further ones point at it. ODF has no notes inside notes.
-    fn footnote(&mut self, label: &str) {
+    /// further ones point at it. ODF has no notes inside notes. `gap` (from
+    /// `export::note_gaps`) only matters to a reference written as raised
+    /// text: how real notes side by side look is the word processor's call.
+    fn footnote(&mut self, label: &str, gap: bool) {
         self.ensure_para();
         let key = export::note_key(label);
         let n = self.marker(&key);
         let events = if self.in_note { None } else { self.notes.remove(&key) };
         let Some(events) = events else {
+            if gap {
+                self.text(export::NOTE_GAP);
+            }
             self.raw("<text:span text:style-name=\"Sup\">");
             if self.in_note {
                 self.text(&n);
@@ -1936,7 +1942,7 @@ impl OdtWriter<'_> {
         self.prev_space = false;
     }
 
-    fn event(&mut self, event: Event) {
+    fn event(&mut self, event: Event, gap: bool) {
         // Code block text and image alt text are collected, not written.
         if let Some(code) = &mut self.code {
             match &event {
@@ -1967,7 +1973,7 @@ impl OdtWriter<'_> {
                 self.text(t.trim_end_matches('\n'));
                 self.close_para();
             }
-            Event::FootnoteReference(label) => self.footnote(&label),
+            Event::FootnoteReference(label) => self.footnote(&label, gap),
             Event::SoftBreak => self.inline_text(" "),
             Event::HardBreak => {
                 self.ensure_para();
@@ -2461,6 +2467,17 @@ mod tests {
     fn a_second_reference_to_a_note_survives() {
         let md = "a[^1] 5[^1] b[^2] c[^1]\n\n[^1]: N\n\n[^2]: M\n";
         assert_eq!(round_trip(md, "noteref"), md);
+    }
+
+    /// Notes 2 and 3 side by side must not read as 23 where the numbers are
+    /// plain raised text; real notes stay as they were.
+    #[test]
+    fn raised_note_numbers_side_by_side_are_kept_apart() {
+        let back = round_trip("A[^a] B[^b] C[^c].\n\n[^a]: See[^b][^c].\n\n[^b]: M\n\n[^c]: N\n", "gapnote");
+        assert!(back.contains("[^1]: See<sup>2\u{a0}3</sup>."), "{back}");
+        let notes = "\n\n[^1]: M\n\n[^2]: N\n";
+        let back = round_trip(&format!("A[^1][^2] B[^1][^2] x<sup>2</sup>[^1]{notes}"), "gapbody");
+        assert_eq!(back, format!("A[^1][^2] B[^1]\u{a0}[^2] x<sup>2</sup>\u{a0}[^1]{notes}"));
     }
 
     #[test]
