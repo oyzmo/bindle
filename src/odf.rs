@@ -23,6 +23,7 @@ use quick_xml::events::{BytesStart, Event as Xml};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
+use crate::export::HtmlMark;
 use crate::export::{self, Content};
 
 /// Cap on a decompressed XML part: enforced on the stream, since a hostile
@@ -1417,6 +1418,8 @@ const STYLES_BODY: &str = r##"<office:font-face-decls>
 /// Automatic styles: strikethrough (no common style exists for it), aligned
 /// table paragraphs, the table/cell/frame looks.
 const AUTOMATIC_STYLES: &str = r##"<style:style style:name="Strike" style:family="text"><style:text-properties style:text-line-through-style="solid" style:text-line-through-type="single"/></style:style>
+<style:style style:name="Sub" style:family="text"><style:text-properties style:text-position="sub 58%"/></style:style>
+<style:style style:name="Sup" style:family="text"><style:text-properties style:text-position="super 58%"/></style:style>
 <style:style style:name="TD" style:family="paragraph" style:parent-style-name="Table_20_Contents"/>
 <style:style style:name="TDc" style:family="paragraph" style:parent-style-name="Table_20_Contents"><style:paragraph-properties fo:text-align="center"/></style:style>
 <style:style style:name="TDr" style:family="paragraph" style:parent-style-name="Table_20_Contents"><style:paragraph-properties fo:text-align="end"/></style:style>
@@ -1578,6 +1581,11 @@ struct OdtWriter<'a> {
     /// Open `text:a` elements; an image that can't be embedded must not
     /// become a link inside one (a badge: `[![build](….svg)](ci)`).
     links: usize,
+    /// Footnote texts by label, taken out of the document's flow: ODF keeps
+    /// a note inside the sentence that refers to it.
+    notes: HashMap<String, Vec<Event<'static>>>,
+    numbers: export::Notes,
+    in_note: bool,
 }
 
 impl OdtWriter<'_> {
@@ -1635,10 +1643,87 @@ impl OdtWriter<'_> {
     }
 
     fn run(&mut self, markdown: &str) {
+        let mut body = Vec::new();
+        let mut order = Vec::new();
+        let mut note: Option<(String, Vec<Event<'static>>)> = None;
         for event in Parser::new_ext(markdown, export::parser_options()) {
-            self.event(event);
+            match event {
+                Event::Start(Tag::FootnoteDefinition(label)) => note = Some((label.to_string(), Vec::new())),
+                Event::End(TagEnd::FootnoteDefinition) => {
+                    if let Some((label, events)) = note.take() {
+                        order.push(label.clone());
+                        self.notes.entry(label).or_insert(events);
+                    }
+                }
+                event => match &mut note {
+                    Some((_, events)) => events.push(event.into_static()),
+                    None => body.push(event.into_static()),
+                },
+            }
+        }
+        self.events(body);
+        // Notes nothing (or only another note) refers to would be lost.
+        for label in order {
+            if let Some(events) = self.notes.remove(&label) {
+                let n = self.numbers.number(&label);
+                self.open_para("Text_20_body");
+                self.text(&format!("[{n}] "));
+                self.in_note = true;
+                self.events(events);
+                self.in_note = false;
+            }
         }
         self.close_para();
+    }
+
+    fn events(&mut self, events: Vec<Event<'static>>) {
+        let marks = export::html_marks(events.iter());
+        for (event, mark) in events.into_iter().zip(marks) {
+            match mark {
+                // Alt text is collected, not written.
+                Some(_) if self.image.is_some() => {}
+                Some(HtmlMark::Open("sub")) => self.span("Sub"),
+                Some(HtmlMark::Open("sup")) => self.span("Sup"),
+                Some(HtmlMark::Open(_)) => self.span("Source_20_Text"),
+                Some(HtmlMark::Close(_)) => self.raw("</text:span>"),
+                None => self.event(event),
+            }
+        }
+    }
+
+    /// A reference to a footnote: the first one carries the note itself,
+    /// further ones point at it. ODF has no notes inside notes.
+    fn footnote(&mut self, label: &str) {
+        self.ensure_para();
+        let n = self.numbers.number(label);
+        let events = if self.in_note { None } else { self.notes.remove(label) };
+        let Some(events) = events else {
+            self.raw("<text:span text:style-name=\"Sup\">");
+            if self.in_note {
+                self.text(&n.to_string());
+            } else {
+                self.raw(&format!(
+                    "<text:note-ref text:note-class=\"footnote\" text:reference-format=\"text\" \
+                     text:ref-name=\"ftn{n}\">{n}</text:note-ref>"
+                ));
+            }
+            return self.raw("</text:span>");
+        };
+        // The note is a small document of its own, written aside and then
+        // dropped into the sentence.
+        let (body, para, table) = (std::mem::take(&mut self.body), self.para.take(), self.table.take());
+        let (quote, lists, links) = (self.quote, self.lists, self.links);
+        (self.quote, self.lists, self.links, self.in_note) = (0, 0, 0, true);
+        self.events(events);
+        self.close_para();
+        let note = std::mem::replace(&mut self.body, body);
+        (self.para, self.table, self.in_note) = (para, table, false);
+        (self.quote, self.lists, self.links) = (quote, lists, links);
+        self.raw(&format!(
+            "<text:note text:id=\"ftn{n}\" text:note-class=\"footnote\"><text:note-citation>{n}\
+             </text:note-citation><text:note-body>{note}</text:note-body></text:note>"
+        ));
+        self.prev_space = false;
     }
 
     fn event(&mut self, event: Event) {
@@ -1672,6 +1757,7 @@ impl OdtWriter<'_> {
                 self.text(t.trim_end_matches('\n'));
                 self.close_para();
             }
+            Event::FootnoteReference(label) => self.footnote(&label),
             Event::SoftBreak => self.inline_text(" "),
             Event::HardBreak => {
                 self.ensure_para();
@@ -1689,6 +1775,8 @@ impl OdtWriter<'_> {
 
     fn start(&mut self, tag: Tag) {
         match tag {
+            // A note listed at the end already has its number's paragraph.
+            Tag::Paragraph if self.in_note && self.para.is_some() => {}
             Tag::Paragraph => self.open_para(self.body_style()),
             Tag::Heading { level, .. } => {
                 self.close_para();
@@ -1699,9 +1787,16 @@ impl OdtWriter<'_> {
                 self.para = Some("</text:h>");
                 self.prev_space = true;
             }
-            Tag::BlockQuote(_) => {
+            Tag::BlockQuote(kind) => {
                 self.close_para();
                 self.quote += 1;
+                if let Some(kind) = kind {
+                    self.open_para(self.body_style());
+                    self.span("Strong_20_Emphasis");
+                    self.text(export::alert_title(kind));
+                    self.raw("</text:span>");
+                    self.close_para();
+                }
             }
             Tag::CodeBlock(_) => {
                 self.close_para();
@@ -1724,7 +1819,7 @@ impl OdtWriter<'_> {
             }
             Tag::Table(aligns) => {
                 self.close_para();
-                let flat = self.lists > 0;
+                let flat = self.lists > 0 || self.in_note;
                 self.table = Some(TableOut { aligns, rows: Vec::new(), head: false, cell: None, flat });
             }
             Tag::TableHead => {
@@ -1920,6 +2015,9 @@ pub fn write_odt(path: &Path, title: &str, text: &str, content: Content) -> Resu
                 table: None,
                 tables: 0,
                 links: 0,
+                notes: HashMap::new(),
+                numbers: export::Notes::default(),
+                in_note: false,
             };
             w.run(text);
             (w.body, w.pictures)
@@ -2085,7 +2183,9 @@ fn main() {
 | 1 | 2 \\| 3 | 4 |
 
 Line one\\
-line  two & \\<more>
+line  two & \\<more> with a note[^1].
+
+[^1]: The *note* text.
 ";
         let path = temp_odt("roundtrip");
         let resolve = |_: &str| None;

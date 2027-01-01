@@ -1,5 +1,5 @@
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -7,7 +7,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use gtk4::prelude::*;
 use gtk4::{gdk, gdk_pixbuf, gio, glib, pango};
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Parser, Tag, TagEnd};
+
+use crate::blocks::{self, CHECKBOX_FONTS, LIST_STEP, MARKER_FEATURES, QUOTE};
+use crate::doc::DocKind;
+use crate::export::{alert_title, html_marks, script_digits, HtmlMark, Notes};
 
 /// Maximum thumbnail width in the preview pane.
 const IMAGE_MAX_WIDTH: i32 = 220;
@@ -318,9 +322,24 @@ pub fn setup_tags(buffer: &gtk4::TextBuffer) {
         .build());
     add(gtk4::TextTag::builder()
         .name("quote")
-        .style(pango::Style::Italic)
-        .left_margin(16)
         .build());
+    // Code blocks: the panel behind them is painted by `blocks::PreviewView`.
+    add(gtk4::TextTag::builder().name("code-block").family("monospace").build());
+    add(gtk4::TextTag::builder().name("kbd").family("monospace").build());
+    add(gtk4::TextTag::builder().name("sub").scale(0.75).build());
+    add(gtk4::TextTag::builder().name("sup").scale(0.75).build());
+    add(gtk4::TextTag::builder().name("footnote").scale(0.75).build());
+    add(gtk4::TextTag::builder().name("note").scale(0.88).build());
+    // The line is painted across the view; the text is there to be copied.
+    add(gtk4::TextTag::builder()
+        .name("rule")
+        // Not quite 0: pango takes a zero alpha for "not set".
+        .foreground_rgba(&gdk::RGBA::new(0.0, 0.0, 0.0, 0.001))
+        .build());
+    for (name, _) in ALERTS {
+        add(gtk4::TextTag::builder().name(name).weight(700).build());
+    }
+    crate::highlight::setup_tags(buffer);
     add(gtk4::TextTag::builder()
         .name("link")
         .underline(pango::Underline::Single)
@@ -335,6 +354,7 @@ pub fn setup_tags(buffer: &gtk4::TextBuffer) {
         .wrap_mode(gtk4::WrapMode::None)
         .build());
     add(gtk4::TextTag::builder().name("dim").build());
+    add(gtk4::TextTag::builder().name("checkbox").family(CHECKBOX_FONTS).scale(blocks::CHECKBOX_SCALE).build());
     // Bullets and list numbers, as in the editor. Tabular figures keep a
     // list's numbers in one column.
     add(gtk4::TextTag::builder().name("list-marker").weight(700).font_features(MARKER_FEATURES).build());
@@ -350,97 +370,38 @@ pub fn setup_tags(buffer: &gtk4::TextBuffer) {
     add(gtk4::TextTag::builder().name("hidden").invisible(true).build());
 }
 
-const MARKER_FEATURES: &str = "tnum=1";
+/// Title tags of the alerts, with the letter their bar goes by in a block
+/// tag's path.
+const ALERTS: [(&str, char); 5] = [
+    ("alert-note", 'n'),
+    ("alert-tip", 't'),
+    ("alert-important", 'i'),
+    ("alert-warning", 'w'),
+    ("alert-caution", 'c'),
+];
 
-/// Name prefix of the tags that indent list lines; see [`ListLine::tag`].
-const LIST_TAG: &str = "li|";
-
-/// The view's own left margin, and the `quote` tag's: a list tag's margin
-/// replaces both rather than adding to them.
-const VIEW_MARGIN: i32 = 12;
-const QUOTE_MARGIN: i32 = 16;
-
-/// Spaces a nested list is indented by in the preview's text.
-const LIST_STEP: &str = "    ";
-
-/// The tag indenting one line of a list, created on first use.
-///
-/// Its name holds everything the indent is computed from — whether the line
-/// is quoted, the widest marker of each list around it, and the text its
-/// first display line starts with — because the indent is in pixels and has
-/// to follow the font: [`layout_list_tags`] works it out from the name alone.
-fn list_tag(table: &gtk4::TextTagTable, quoted: bool, widest: &[String], lead: &str) -> gtk4::TextTag {
-    // Every digit is as wide as any other, so items share their tags.
-    let lead: String = lead.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
-    let name = format!("{LIST_TAG}{}|{}|{lead}", if quoted { "q" } else { "" }, widest.join("/"));
-    table.lookup(&name).unwrap_or_else(|| {
-        let tag = gtk4::TextTag::new(Some(&name));
-        table.add(&tag);
-        tag
-    })
+fn alert(kind: BlockQuoteKind) -> (&'static str, char) {
+    ALERTS[match kind {
+        BlockQuoteKind::Note => 0,
+        BlockQuoteKind::Tip => 1,
+        BlockQuoteKind::Important => 2,
+        BlockQuoteKind::Warning => 3,
+        BlockQuoteKind::Caution => 4,
+    }]
 }
 
-/// Size the list tags for the font `view` draws with: wrapped lines hang
-/// under their item's text, a nested list starts where that text does, and
-/// numbers line up on their last digit. Call after a render and after a font
-/// change; tags already right are left alone, since setting one re-lays out
-/// every line it covers.
-pub fn layout_list_tags(view: &gtk4::TextView) {
-    let mut widths: HashMap<(String, bool), i32> = HashMap::new();
-    let mut measure = |text: &str, marker: bool| -> i32 {
-        *widths.entry((text.to_string(), marker)).or_insert_with(|| {
-            let layout = view.create_pango_layout(Some(text));
-            if marker {
-                let attrs = pango::AttrList::new();
-                attrs.insert(pango::AttrInt::new_weight(pango::Weight::Bold));
-                attrs.insert(pango::AttrFontFeatures::new(MARKER_FEATURES));
-                layout.set_attributes(Some(&attrs));
-            }
-            layout.pixel_size().0
-        })
-    };
-    let mut tags = Vec::new();
-    view.buffer().tag_table().foreach(|tag| {
-        if let Some(name) = tag.name().filter(|n| n.starts_with(LIST_TAG)) {
-            tags.push((tag.clone(), name.to_string()));
-        }
-    });
-    for (tag, name) in tags {
-        let mut parts = name[LIST_TAG.len()..].splitn(3, '|');
-        let (Some(quote), Some(widest), Some(lead)) = (parts.next(), parts.next(), parts.next()) else {
-            continue;
-        };
-        let space = measure(" ", false);
-        let step = measure(LIST_STEP, false);
-        let base = if quote.is_empty() { VIEW_MARGIN } else { QUOTE_MARGIN };
-        // Where the innermost list starts, and where its text does.
-        let (mut start, mut text) = (base, base);
-        for marker in widest.split('/') {
-            let width = measure(marker, true) + space;
-            (start, text) = (text.max(start), text.max(start) + width);
-            // A bullet is narrower than the indent nested text begins with.
-            if start > base && start - base < step {
-                let shift = step - (start - base);
-                (start, text) = (start + shift, text + shift);
-            }
-        }
-        let marker = lead.trim();
-        let mut lead_width = measure(&lead[..lead.len() - lead.trim_start().len()], false);
-        if !marker.is_empty() {
-            lead_width += measure(marker, true) + space;
-        }
-        let margin = (text - lead_width).max(0);
-        let above = if marker.is_empty() { 0 } else { space };
-        if tag.left_margin() != margin || !tag.is_left_margin_set() {
-            tag.set_left_margin(margin);
-        }
-        if tag.indent() != -lead_width || !tag.is_indent_set() {
-            tag.set_indent(-lead_width);
-        }
-        if tag.pixels_above_lines() != above {
-            tag.set_pixels_above_lines(above);
-        }
-    }
+/// What a code fence's language is highlighted as: the ones the editor
+/// knows; anything else stays plain.
+fn code_kind(lang: &str) -> Option<DocKind> {
+    let name = lang.split([' ', ',', '{']).next().unwrap_or("").to_ascii_lowercase();
+    Some(match name.as_str() {
+        "sh" | "bash" | "zsh" | "ksh" | "shell" => DocKind::Shell,
+        "json" | "jsonc" => DocKind::Json,
+        "yaml" | "yml" => DocKind::Yaml,
+        "toml" | "ini" | "cfg" | "conf" => DocKind::Toml,
+        "xml" | "html" | "svg" | "xsd" | "xsl" | "xslt" => DocKind::Xml,
+        _ => return None,
+    })
 }
 
 /// Point the preview's tinted tags at `colors`.
@@ -459,7 +420,13 @@ pub fn retint(buffer: &gtk4::TextBuffer, colors: &crate::theme::Tags) {
     set("link", colors.link);
     set("dim", colors.dim);
     set("list-marker", colors.marker);
-    if let Some(tag) = table.lookup("code") {
+    set("checkbox", colors.marker);
+    set("footnote", colors.link);
+    for (name, kind) in ALERTS {
+        set(name, blocks::alert_color(colors, kind));
+    }
+    crate::highlight::retint(buffer, colors);
+    for tag in ["code", "kbd"].iter().filter_map(|name| table.lookup(name)) {
         let (color, alpha) = colors.code_bg;
         let mut rgba: gtk4::gdk::RGBA = color.parse().unwrap_or(gtk4::gdk::RGBA::new(
             0.5, 0.5, 0.5, 1.0,
@@ -611,6 +578,7 @@ struct TableState {
     tag_base: usize,
     /// Source char offset where each row starts, parallel to `rows`.
     row_src: Vec<Option<i32>>,
+    aligns: Vec<Alignment>,
 }
 
 /// Resolves a local image reference to its thumbnail (assets inside a
@@ -640,10 +608,25 @@ struct Renderer<'a> {
     /// Nothing has been written since the innermost item's marker, so its
     /// first paragraph flows on the marker's line.
     item_fresh: bool,
-    /// Per open list, its widest marker ("10.", "•").
-    widest: Vec<String>,
-    /// Per list still to come, in document order: its item count.
-    list_lens: std::collections::VecDeque<u64>,
+    /// The quotes and lists around the current line; see `blocks::block_tag`.
+    path: Vec<String>,
+    /// Inside a code block: its language and where its text starts.
+    code: Option<(String, i32)>,
+    /// Per list still to come, in document order: its item count, and
+    /// whether any item is a task.
+    list_info: VecDeque<(u64, bool)>,
+    /// Per item still to come: whether it is a task.
+    task_items: VecDeque<bool>,
+    /// Per open item: a ticked task, whose text is dimmed.
+    done: Vec<bool>,
+    /// The next block follows an alert's title without a blank line.
+    after_title: bool,
+    /// The previous block was a footnote's text; a further one joins it.
+    after_note: bool,
+    /// The previous block was a code panel, which needs room below it even
+    /// where list items otherwise follow each other directly.
+    after_code: bool,
+    notes: Notes,
     /// What the list line being written starts with, up to its text.
     list_lead: String,
     /// Last two characters written, used to manage blank lines between blocks.
@@ -743,6 +726,7 @@ impl<'a> Renderer<'a> {
             return;
         }
         self.item_fresh = false;
+        self.after_title = false;
         if let Some(table) = &mut self.table {
             if let Some(cell) = table.rows.last_mut().and_then(|r| r.last_mut()) {
                 if cell.src.is_none() {
@@ -752,9 +736,15 @@ impl<'a> Renderer<'a> {
                     // longer maps the whole cell char-for-char.
                     cell.src = cell.src.map(|(start, _)| (start, false));
                 }
+                let own = &self.tags[table.tag_base.min(self.tags.len())..];
                 // Links stay inert in tables, so they don't get link styling.
+                // Small raised text would break the columns: digits have
+                // characters for it, anything else stays as it is.
+                let raised = own.iter().any(|t| matches!(*t, "sup" | "footnote"));
+                let small = raised || own.contains(&"sub");
+                let text = &if small { script_digits(text, raised) } else { text.to_string() };
                 let tags: Vec<&'static str> =
-                    self.tags[table.tag_base.min(self.tags.len())..].iter().copied().filter(|t| *t != "link").collect();
+                    own.iter().copied().filter(|t| !matches!(*t, "link" | "sub" | "sup" | "footnote")).collect();
                 let at = cell.text.chars().count();
                 if cell.runs.last().map(|r| &r.1) != Some(&tags) {
                     cell.runs.push((at, tags));
@@ -765,14 +755,19 @@ impl<'a> Renderer<'a> {
         }
         let mut iter = self.buffer.end_iter();
         let at = iter.offset();
+        let dimmed = self.done.last() == Some(&true);
+        if dimmed {
+            self.tags.push("dim");
+        }
         if self.tags.is_empty() {
             self.buffer.insert(&mut iter, text);
         } else {
             self.buffer.insert_with_tags_by_name(&mut iter, text, &self.tags);
         }
-        if !self.item_indents.is_empty() && !self.tags.contains(&"table") {
-            self.tag_list_lines(at, text);
+        if dimmed {
+            self.tags.pop();
         }
+        self.tag_block_lines(at, text);
         if let Some((source, exact)) = self.map_src {
             self.map.entries.push(MapEntry {
                 preview: at,
@@ -786,18 +781,22 @@ impl<'a> Renderer<'a> {
         self.tail = [chars.next().unwrap_or(self.tail[1]), last];
     }
 
-    /// Indent the list lines `text`, just written at `at`, belongs to. Only
-    /// the line its item's marker is on starts with a lead; after a line
-    /// break the text starts straight away.
-    fn tag_list_lines(&mut self, at: i32, text: &str) {
+    /// Give the lines `text`, just written at `at`, belongs to the block tag
+    /// of the quotes, lists and code around them. Only the line its item's
+    /// marker is on starts with a lead; after a line break the text starts
+    /// straight away.
+    fn tag_block_lines(&mut self, at: i32, text: &str) {
+        let code = self.code.is_some();
+        if self.path.is_empty() && !code {
+            return;
+        }
         let end = self.buffer.end_iter();
-        let quoted = self.tags.contains(&"quote");
         let table = self.buffer.tag_table();
         let mut from = at;
         if !self.list_lead.is_empty() {
             let first = text.split_inclusive('\n').next().unwrap_or(text);
             let to = at + first.chars().count() as i32;
-            let tag = list_tag(&table, quoted, &self.widest, &self.list_lead);
+            let tag = blocks::block_tag(&table, code, &self.path, &self.list_lead);
             self.buffer.apply_tag(&tag, &self.buffer.iter_at_offset(at), &self.buffer.iter_at_offset(to));
             if first.ends_with('\n') {
                 self.list_lead.clear();
@@ -805,8 +804,18 @@ impl<'a> Renderer<'a> {
             from = to;
         }
         if from < end.offset() {
-            let tag = list_tag(&table, quoted, &self.widest, "");
+            let tag = blocks::block_tag(&table, code, &self.path, "");
             self.buffer.apply_tag(&tag, &self.buffer.iter_at_offset(from), &end);
+        }
+    }
+
+    /// Colour a finished code block the way the editor colours such a file.
+    fn highlight_code(&self, lang: &str, start: i32) {
+        let Some(kind) = code_kind(lang) else { return };
+        let text = self.buffer.text(&self.buffer.iter_at_offset(start), &self.buffer.end_iter(), true);
+        for span in crate::highlight::spans(&text, kind) {
+            let (a, b) = (self.buffer.iter_at_offset(start + span.start), self.buffer.iter_at_offset(start + span.end));
+            self.buffer.apply_tag_by_name(span.tag, &a, &b);
         }
     }
 
@@ -818,6 +827,9 @@ impl<'a> Renderer<'a> {
 
     /// Ensure the next block starts on its own line with a blank line above it.
     fn block_gap(&mut self) {
+        if std::mem::take(&mut self.after_title) {
+            return;
+        }
         if self.buffer.char_count() == 0 {
             return;
         }
@@ -836,10 +848,7 @@ impl<'a> Renderer<'a> {
     }
 
     fn run(&mut self, markdown: &str) {
-        let mut options = Options::empty();
-        options.insert(Options::ENABLE_TABLES);
-        options.insert(Options::ENABLE_STRIKETHROUGH);
-        options.insert(Options::ENABLE_TASKLISTS);
+        let options = crate::export::parser_options();
 
         let mut pos = CharPos { text: markdown, byte: 0, chars: 0 };
         // Anchor at the event's source start (or, for End events, its end so
@@ -854,20 +863,28 @@ impl<'a> Renderer<'a> {
             Some((pos.at(if at_end { range.end } else { range.start }), false))
         };
 
-        // A list's numbers are aligned to its widest one, so its length has
-        // to be known before its first item is written.
+        // A list's markers are aligned to its widest one, so its items have
+        // to be known before the first is written.
         let events: Vec<_> = Parser::new_ext(markdown, options).into_offset_iter().collect();
-        let mut lens: Vec<u64> = Vec::new();
+        let mut lists: Vec<(u64, bool)> = Vec::new();
         let mut open: Vec<usize> = Vec::new();
-        for (event, _) in &events {
+        for (i, (event, _)) in events.iter().enumerate() {
             match event {
                 Event::Start(Tag::List(_)) => {
-                    open.push(lens.len());
-                    lens.push(0);
+                    open.push(lists.len());
+                    lists.push((0, false));
                 }
                 Event::Start(Tag::Item) => {
+                    // A loose item wraps its text, box included, in a paragraph.
+                    let next = match events.get(i + 1) {
+                        Some((Event::Start(Tag::Paragraph), _)) => events.get(i + 2),
+                        next => next,
+                    };
+                    let task = matches!(next, Some((Event::TaskListMarker(_), _)));
+                    self.task_items.push_back(task);
                     if let Some(&list) = open.last() {
-                        lens[list] += 1;
+                        lists[list].0 += 1;
+                        lists[list].1 |= task;
                     }
                 }
                 Event::End(TagEnd::List(_)) => {
@@ -876,9 +893,20 @@ impl<'a> Renderer<'a> {
                 _ => {}
             }
         }
-        self.list_lens = lens.into();
+        self.list_info = lists.into();
+        let marks = html_marks(events.iter().map(|(event, _)| event));
 
-        for (event, range) in events {
+        for ((event, range), mark) in events.into_iter().zip(marks) {
+            match mark {
+                Some(HtmlMark::Open(tag)) => self.tags.push(tag),
+                Some(HtmlMark::Close(_)) => {
+                    self.tags.pop();
+                }
+                None => {}
+            }
+            if mark.is_some() {
+                continue;
+            }
             self.map_src = match &event {
                 Event::Text(text) | Event::Code(text) => anchor(&range, Some(text), false),
                 Event::End(_) => anchor(&range, None, true),
@@ -897,20 +925,34 @@ impl<'a> Renderer<'a> {
                 Event::HardBreak => self.insert("\n"),
                 Event::Rule => {
                     self.block_gap();
-                    self.insert_dim("────────────────");
+                    self.tags.push("rule");
+                    self.insert("───");
+                    self.tags.pop();
                 }
                 Event::TaskListMarker(done) => {
                     let start = self.buffer.end_iter().offset();
                     // The box belongs with the marker: the paragraph after
                     // it is still the item's first.
                     let fresh = self.item_fresh;
-                    self.insert(if done { "☑ " } else { "☐ " });
+                    self.tags.push("checkbox");
+                    self.insert(if done { "☑" } else { "☐" });
+                    self.tags.pop();
+                    self.insert(" ");
+                    if let Some(item) = self.done.last_mut() {
+                        *item = done;
+                    }
                     self.item_fresh = fresh;
                     // The marker's range starts at its `[`; ui.rs re-checks
                     // the bracket before editing, in case the text moved.
                     if let Some((source, _)) = self.map_src {
                         self.checkboxes.push(Checkbox { start, source, checked: done });
                     }
+                }
+                Event::FootnoteReference(label) => {
+                    let n = self.notes.number(&label);
+                    self.tags.push("footnote");
+                    self.insert(&n.to_string());
+                    self.tags.pop();
                 }
                 Event::Html(text) | Event::InlineHtml(text) => self.insert_dim(&text),
                 _ => {}
@@ -919,6 +961,8 @@ impl<'a> Renderer<'a> {
     }
 
     fn start(&mut self, tag: Tag) {
+        let after_note = std::mem::take(&mut self.after_note);
+        let after_code = std::mem::take(&mut self.after_code);
         match tag {
             Tag::Paragraph => {
                 // Inside list items the first paragraph flows on the
@@ -957,52 +1001,94 @@ impl<'a> Renderer<'a> {
                     _ => "h4",
                 });
             }
-            Tag::BlockQuote(_) => {
+            Tag::BlockQuote(None) => {
                 self.block_gap();
+                self.path.push(QUOTE.to_string());
                 self.tags.push("quote");
+            }
+            Tag::BlockQuote(Some(kind)) => {
+                self.block_gap();
+                let (tag, letter) = alert(kind);
+                self.path.push(format!("{QUOTE}{letter}"));
+                self.tags.push(tag);
+                self.insert(alert_title(kind));
+                self.tags.pop();
+                self.insert("\n");
+                self.after_title = true;
+            }
+            // Laid out like a list item, with the note's number as marker.
+            Tag::FootnoteDefinition(label) => {
+                if after_note {
+                    self.line_break();
+                } else {
+                    self.block_gap();
+                }
+                let marker = format!("{}.", self.notes.number(&label));
+                self.path.push(blocks::same_digits(&marker));
+                self.lists.push(None);
+                self.tags.push("note");
+                self.list_lead = format!("{marker} ");
+                self.item_indents.push(" ".repeat(self.list_lead.chars().count()));
+                self.done.push(false);
+                self.tags.push("list-marker");
+                self.insert(&marker);
+                self.tags.pop();
+                self.insert(" ");
+                self.item_fresh = true;
             }
             Tag::CodeBlock(kind) => {
                 self.block_gap();
-                if let CodeBlockKind::Fenced(lang) = &kind {
-                    if !lang.is_empty() {
-                        self.insert_dim(&format!("{lang}\n"));
-                    }
+                let lang = match &kind {
+                    CodeBlockKind::Fenced(lang) => lang.to_string(),
+                    CodeBlockKind::Indented => String::new(),
+                };
+                self.code = Some((String::new(), 0));
+                if !lang.is_empty() {
+                    self.insert_dim(&format!("{lang}\n"));
                 }
-                self.tags.push("code");
+                self.code = Some((lang, self.buffer.end_iter().offset()));
+                self.tags.push("code-block");
             }
             Tag::List(start) => {
                 if self.lists.is_empty() {
                     self.block_gap();
+                } else {
+                    self.line_break();
                 }
-                let len = self.list_lens.pop_front().unwrap_or(0);
-                self.widest.push(match start {
-                    Some(first) => format!("{}.", first + len.saturating_sub(1)),
+                let (len, tasks) = self.list_info.pop_front().unwrap_or_default();
+                self.path.push(match start {
+                    Some(first) => blocks::same_digits(&format!("{}.", first + len.saturating_sub(1))),
+                    None if tasks => "☑".to_string(),
                     None => "•".to_string(),
                 });
-                // One width per digit count, so lists share their tags.
-                if let Some(widest) = self.widest.last_mut() {
-                    *widest = widest.chars().map(|c| if c.is_ascii_digit() { '0' } else { c }).collect();
-                }
                 self.lists.push(start);
             }
             Tag::Item => {
+                if after_code {
+                    self.block_gap();
+                }
                 self.line_break();
+                let task = self.task_items.pop_front().unwrap_or(false);
                 let indent = LIST_STEP.repeat(self.lists.len().saturating_sub(1));
                 let marker = match self.lists.last_mut() {
                     Some(Some(n)) => {
                         let marker = format!("{n}.");
                         *n += 1;
-                        marker
+                        Some(marker)
                     }
-                    _ => "•".to_string(),
+                    // A task's box stands in for the bullet.
+                    _ => (!task).then(|| "•".to_string()),
                 };
-                self.list_lead = format!("{indent}{marker} ");
+                self.list_lead = format!("{indent}{} ", marker.as_deref().unwrap_or("☑"));
                 self.item_indents.push(" ".repeat(self.list_lead.chars().count()));
+                self.done.push(false);
                 self.insert(&indent);
-                self.tags.push("list-marker");
-                self.insert(&marker);
-                self.tags.pop();
-                self.insert(" ");
+                if let Some(marker) = marker {
+                    self.tags.push("list-marker");
+                    self.insert(&marker);
+                    self.tags.pop();
+                    self.insert(" ");
+                }
                 self.item_fresh = true;
             }
             Tag::Emphasis => self.tags.push("italic"),
@@ -1030,9 +1116,9 @@ impl<'a> Renderer<'a> {
                     self.tags.push("italic");
                 }
             }
-            Tag::Table(_) => {
+            Tag::Table(aligns) => {
                 self.block_gap();
-                self.table = Some(TableState { tag_base: self.tags.len(), ..Default::default() });
+                self.table = Some(TableState { tag_base: self.tags.len(), aligns, ..Default::default() });
             }
             Tag::TableHead | Tag::TableRow => {
                 if let Some(table) = &mut self.table {
@@ -1081,9 +1167,30 @@ impl<'a> Renderer<'a> {
                     end: 0,
                 });
             }
-            TagEnd::BlockQuote(_) | TagEnd::CodeBlock => {
+            TagEnd::BlockQuote(kind) => {
+                if kind.is_none() {
+                    self.tags.pop();
+                }
+                self.line_break();
+                self.path.pop();
+                self.after_title = false;
+            }
+            TagEnd::CodeBlock => {
                 self.tags.pop();
                 self.line_break();
+                if let Some((lang, start)) = self.code.take() {
+                    self.highlight_code(&lang, start);
+                }
+                self.after_code = true;
+            }
+            TagEnd::FootnoteDefinition => {
+                self.line_break();
+                self.tags.pop();
+                self.item_indents.pop();
+                self.done.pop();
+                self.lists.pop();
+                self.path.pop();
+                self.after_note = true;
             }
             TagEnd::Table => {
                 if let Some(table) = self.table.take() {
@@ -1093,12 +1200,13 @@ impl<'a> Renderer<'a> {
             }
             TagEnd::List(_) => {
                 self.lists.pop();
-                self.widest.pop();
+                self.path.pop();
                 self.line_break();
             }
             TagEnd::Item => {
                 self.item_indents.pop();
                 self.line_break();
+                self.done.pop();
             }
             TagEnd::HtmlBlock => self.line_break(),
             TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
@@ -1132,6 +1240,8 @@ impl<'a> Renderer<'a> {
         self.buffer.insert_paintable(&mut iter, &fit_texture(texture));
         self.tail = [self.tail[1], '\u{FFFC}'];
         self.item_fresh = false;
+        self.after_title = false;
+        self.tag_block_lines(at, "\u{FFFC}");
         if let Some((source, _)) = self.map_src {
             self.map.entries.push(MapEntry { preview: at, len: 1, source, exact: false });
         }
@@ -1265,8 +1375,11 @@ impl<'a> Renderer<'a> {
             }
         }
         let borders = 3 * (cols - 1);
+        // Quotes and lists push the table in, by about this many columns.
+        let inset: usize = self.path.iter().map(|e| if e.starts_with(QUOTE) { 3 } else { e.chars().count() + 1 }).sum();
         let widths = self
             .table_cols
+            .map(|avail| avail.saturating_sub(inset))
             .and_then(|avail| fit_columns(&natural, &word, avail.checked_sub(borders)?))
             .unwrap_or_else(|| natural.clone());
         // Once rows wrap they would run into each other: a bordered blank
@@ -1297,6 +1410,16 @@ impl<'a> Renderer<'a> {
                     if header {
                         self.tags.push("bold");
                     }
+                    let pad = widths[i].saturating_sub(text_width(text));
+                    let before = match table.aligns.get(i) {
+                        Some(Alignment::Right) => pad,
+                        Some(Alignment::Center) => pad / 2,
+                        _ => 0,
+                    };
+                    let exact = self.map_src;
+                    self.map_src = exact.map(|(s, _)| (s, false));
+                    self.insert(&" ".repeat(before));
+                    self.map_src = exact;
                     let cell = row.get(i);
                     let runs = cell.map(|c| c.runs_in(at as usize, text.chars().count())).unwrap_or_default();
                     if runs.is_empty() {
@@ -1319,8 +1442,7 @@ impl<'a> Renderer<'a> {
                     }
                     self.map_src = self.map_src.map(|(s, _)| (s, false));
                     if i + 1 < cols {
-                        let pad = widths[i].saturating_sub(text_width(text));
-                        self.insert(&" ".repeat(pad));
+                        self.insert(&" ".repeat(pad - before));
                         self.insert_dim(" │ ");
                     }
                 }
@@ -1639,7 +1761,11 @@ fn copy_range(src: &gtk4::TextBuffer, from: i32, to: i32, dst: &gtk4::TextBuffer
     while pos < to {
         let iter = src.iter_at_offset(pos);
         if let Some(paintable) = iter.paintable() {
+            let at = insert.offset();
             dst.insert_paintable(&mut insert, &paintable);
+            for tag in iter.tags() {
+                dst.apply_tag(&tag, &dst.iter_at_offset(at), &insert);
+            }
             pos += 1;
             continue;
         }
@@ -1727,8 +1853,15 @@ pub fn render_fitted(
         lists: Vec::new(),
         item_indents: Vec::new(),
         item_fresh: false,
-        widest: Vec::new(),
-        list_lens: Default::default(),
+        path: Vec::new(),
+        code: None,
+        list_info: VecDeque::new(),
+        task_items: VecDeque::new(),
+        done: Vec::new(),
+        after_title: false,
+        after_note: false,
+        after_code: false,
+        notes: Notes::default(),
         list_lead: String::new(),
         tail: ['\n', '\n'],
         table: None,

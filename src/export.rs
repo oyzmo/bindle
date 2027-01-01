@@ -1,10 +1,11 @@
 //! Document export: self-contained single-file HTML (images embedded as
 //! data: URIs) and paginated PDF rendered with pango on a cairo PDF surface.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use gtk4::{gdk_pixbuf, gio, glib, pango};
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 
 /// What the exported document contains. `Markdown` gets rendered structure;
 /// `Plain` is emitted verbatim in monospace (TXT/NFO/JSON/YAML/TOML).
@@ -22,7 +23,81 @@ pub(crate) fn parser_options() -> Options {
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_STRIKETHROUGH);
     options.insert(Options::ENABLE_TASKLISTS);
+    options.insert(Options::ENABLE_FOOTNOTES);
+    // Alerts: `> [!NOTE]`.
+    options.insert(Options::ENABLE_GFM);
     options
+}
+
+/// The heading an alert is shown with.
+pub(crate) fn alert_title(kind: BlockQuoteKind) -> &'static str {
+    match kind {
+        BlockQuoteKind::Note => "Note",
+        BlockQuoteKind::Tip => "Tip",
+        BlockQuoteKind::Important => "Important",
+        BlockQuoteKind::Warning => "Warning",
+        BlockQuoteKind::Caution => "Caution",
+    }
+}
+
+/// Footnote numbers, given out in order of first appearance (reference or
+/// definition), as pulldown-cmark's HTML does: preview and exports agree.
+#[derive(Default)]
+pub(crate) struct Notes(HashMap<String, usize>);
+
+impl Notes {
+    pub fn number(&mut self, label: &str) -> usize {
+        let next = self.0.len() + 1;
+        *self.0.entry(label.to_string()).or_insert(next)
+    }
+}
+
+/// `text` in raised or lowered digits, for table cells, which hold plain
+/// characters only. Text with anything but digits is returned as it is.
+pub(crate) fn script_digits(text: &str, raised: bool) -> String {
+    let set: Vec<char> = if raised { "⁰¹²³⁴⁵⁶⁷⁸⁹" } else { "₀₁₂₃₄₅₆₇₈₉" }.chars().collect();
+    let digits: Option<String> = text.chars().map(|c| c.to_digit(10).map(|d| set[d as usize])).collect();
+    digits.unwrap_or_else(|| text.to_string())
+}
+
+/// An inline HTML tag that is rendered rather than shown as source.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum HtmlMark {
+    /// "sub", "sup" or "kbd"
+    Open(&'static str),
+    Close(&'static str),
+}
+
+/// Per event, the `<sub>`/`<sup>`/`<kbd>` tag it stands for. Only properly
+/// nested pairs count, so a renderer can push and pop them like emphasis; a
+/// stray tag stays raw text instead of styling the rest of the document.
+pub(crate) fn html_marks<'e, 'a: 'e>(events: impl Iterator<Item = &'e Event<'a>>) -> Vec<Option<HtmlMark>> {
+    let mut marks = Vec::new();
+    // Open tags with their event index; None is an element's boundary.
+    let mut open: Vec<Option<(&'static str, usize)>> = Vec::new();
+    for (i, event) in events.enumerate() {
+        marks.push(None);
+        match event {
+            Event::Start(_) => open.push(None),
+            Event::End(_) => while let Some(Some(_)) = open.pop() {},
+            Event::InlineHtml(html) => {
+                let html = html.to_ascii_lowercase();
+                let name = html.trim_start_matches(['<', '/']).trim_end_matches('>');
+                let Some(name) = ["sub", "sup", "kbd"].into_iter().find(|n| *n == name) else { continue };
+                if !html.starts_with("</") {
+                    open.push(Some((name, i)));
+                } else if let Some(&Some((top, at))) = open.last() {
+                    if top == name {
+                        open.pop();
+                        marks[at] = Some(HtmlMark::Open(name));
+                        marks[i] = Some(HtmlMark::Close(name));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    marks
 }
 
 pub(crate) fn is_local(dest: &str) -> bool {
@@ -51,6 +126,18 @@ pre.plain { background: none; padding: 0; }
 blockquote { margin: 0.6em 0; padding-left: 1em;
              border-left: 3px solid #00000030; color: #5e5c64;
              font-style: italic; }
+.alert-title { font-weight: bold; font-style: normal; margin-bottom: 0; }
+.alert-title + p { margin-top: 0.2em; }
+.markdown-alert-note { border-color: #1c71d8; }
+.markdown-alert-tip { border-color: #26a269; }
+.markdown-alert-important { border-color: #9141ac; }
+.markdown-alert-warning { border-color: #e66100; }
+.markdown-alert-caution { border-color: #e01b24; }
+kbd { font-family: monospace; font-size: 0.88em; padding: 0.1em 0.4em;
+      border: 1px solid #00000030; border-radius: 4px; }
+sub, sup { line-height: 0; }
+.footnote-definition { font-size: 0.88em; margin: 0.4em 0; }
+.footnote-definition p { display: inline; }
 img { max-width: 100%; }
 table { border-collapse: collapse; }
 th, td { border: 1px solid #00000030; padding: 0.3em 0.7em; }
@@ -60,8 +147,9 @@ hr { border: none; border-top: 1px solid #00000030; margin: 1.5em 0; }
   a { color: #78aeed; }
   code, pre { background: #ffffff14; }
   pre.plain { background: none; }
-  blockquote { border-color: #ffffff30; color: #949390; }
-  th, td, hr { border-color: #ffffff30; }
+  blockquote { color: #949390; }
+  blockquote:not([class]) { border-color: #ffffff30; }
+  th, td, hr, kbd { border-color: #ffffff30; }
 }
 ";
 
@@ -144,6 +232,16 @@ pub fn html_document(title: &str, text: &str, content: Content) -> String {
                 }
                 other => other,
             });
+            // pulldown-cmark marks an alert by its class only.
+            let events = events.flat_map(|event| {
+                let title = match &event {
+                    Event::Start(Tag::BlockQuote(Some(kind))) => Some(Event::Html(
+                        format!("<p class=\"alert-title\">{}</p>\n", alert_title(*kind)).into(),
+                    )),
+                    _ => None,
+                };
+                std::iter::once(event).chain(title)
+            });
             let mut out = String::new();
             pulldown_cmark::html::push_html(&mut out, events);
             out
@@ -204,6 +302,8 @@ impl Page {
 }
 
 const BODY_FONT: &str = "Sans 10.5";
+/// Footnote texts.
+const NOTE_FONT: &str = "Sans 8.5";
 const CODE_FONT: &str = "Monospace 8.5";
 /// Tables get their own (smaller, proportional) font: cell text wraps inside
 /// its column, so it needs neither a fixed advance nor the body size.
@@ -225,6 +325,7 @@ const HEADING_FONTS: [&str; 4] = ["Sans Bold 19", "Sans Bold 15", "Sans Bold 12.
 struct TableData {
     rows: Vec<Vec<String>>,
     cols: usize,
+    aligns: Vec<Alignment>,
 }
 
 /// One paginated unit: a text layout, an image, a table, or a horizontal
@@ -297,6 +398,10 @@ struct Builder<'a> {
     lists: Vec<Option<u64>>,
     quote: u32,
     table: Option<Vec<Vec<String>>>,
+    aligns: Vec<Alignment>,
+    notes: Notes,
+    /// Inside a footnote's text.
+    note: bool,
     /// Alt text of an image that got its own block is dropped.
     in_rendered_image: bool,
     /// The current line holds only a list item's marker so far. The item's
@@ -328,7 +433,7 @@ impl Builder<'_> {
             trimmed
         };
         self.blocks.push(Block::text(body, self.font, self.indent, self.space));
-        self.font = BODY_FONT;
+        self.font = if self.note { NOTE_FONT } else { BODY_FONT };
         self.space = 8.0;
     }
 
@@ -362,8 +467,30 @@ impl Builder<'_> {
     }
 
     fn run(&mut self, markdown: &str) {
-        for event in Parser::new_ext(markdown, parser_options()) {
+        let events: Vec<Event> = Parser::new_ext(markdown, parser_options()).collect();
+        let marks = html_marks(events.iter());
+        for (event, mark) in events.into_iter().zip(marks) {
+            match mark {
+                Some(HtmlMark::Open("sub")) => self.open("<sub>", "</sub>"),
+                Some(HtmlMark::Open("sup")) => self.open("<sup>", "</sup>"),
+                Some(HtmlMark::Open(_)) => self.open("<tt>", "</tt>"),
+                Some(HtmlMark::Close(_)) => self.close(),
+                None => {}
+            }
+            if mark.is_some() {
+                continue;
+            }
             match event {
+                Event::FootnoteReference(label) => {
+                    let n = self.notes.number(&label).to_string();
+                    if self.table.is_some() {
+                        self.push_text(&script_digits(&n, true));
+                    } else {
+                        self.open("<sup>", "</sup>");
+                        self.push_text(&n);
+                        self.close();
+                    }
+                }
                 Event::Start(tag) => self.start(tag),
                 Event::End(tag) => self.end(tag),
                 Event::Text(text) => self.push_text(&text),
@@ -390,6 +517,10 @@ impl Builder<'_> {
                 Event::TaskListMarker(done) => {
                     // Part of the marker: the item's text still joins it.
                     let fresh = self.item_fresh;
+                    // The box takes the bullet's place.
+                    if let Some(rest) = self.cur.strip_suffix("• ") {
+                        self.cur.truncate(rest.len());
+                    }
                     self.push_text(if done { "☑ " } else { "☐ " });
                     self.item_fresh = fresh;
                 }
@@ -407,7 +538,7 @@ impl Builder<'_> {
     fn start(&mut self, tag: Tag) {
         match tag {
             Tag::Paragraph => {
-                if self.lists.is_empty() {
+                if self.lists.is_empty() && !(self.note && self.item_fresh) {
                     self.flush();
                 } else if !self.cur.is_empty() && !self.item_fresh {
                     self.cur.push('\n');
@@ -430,10 +561,26 @@ impl Builder<'_> {
                     }
                 }
             }
-            Tag::BlockQuote(_) => {
+            Tag::BlockQuote(kind) => {
                 self.flush();
                 self.quote += 1;
                 self.indent += 14.0;
+                if let Some(kind) = kind {
+                    self.open("<b>", "</b>");
+                    self.push_text(alert_title(kind));
+                    self.close();
+                    self.flush();
+                    self.space = 2.0;
+                }
+            }
+            Tag::FootnoteDefinition(label) => {
+                self.flush();
+                self.note = true;
+                self.font = NOTE_FONT;
+                self.space = 4.0;
+                let n = self.notes.number(&label);
+                self.cur.push_str(&format!("<sup>{n}</sup> "));
+                self.item_fresh = true;
             }
             Tag::List(start) => {
                 self.flush();
@@ -486,8 +633,9 @@ impl Builder<'_> {
                     None => self.push_text("🖼 "),
                 }
             }
-            Tag::Table(_) => {
+            Tag::Table(aligns) => {
                 self.flush();
+                self.aligns = aligns;
                 self.table = Some(Vec::new());
             }
             Tag::TableHead | Tag::TableRow => {
@@ -516,6 +664,11 @@ impl Builder<'_> {
                 self.flush();
                 self.quote = self.quote.saturating_sub(1);
                 self.indent = (self.indent - 14.0).max(0.0);
+            }
+            TagEnd::FootnoteDefinition => {
+                self.flush();
+                self.note = false;
+                self.font = BODY_FONT;
             }
             TagEnd::List(_) => {
                 self.flush();
@@ -561,7 +714,7 @@ impl Builder<'_> {
             }
         }
         self.flush();
-        self.blocks.push(Block::table(TableData { rows, cols }, self.indent));
+        self.blocks.push(Block::table(TableData { rows, cols, aligns: std::mem::take(&mut self.aligns) }, self.indent));
     }
 }
 
@@ -576,6 +729,9 @@ fn markdown_blocks(text: &str, resolve: &dyn Fn(&str) -> Option<Vec<u8>>) -> Vec
         lists: Vec::new(),
         quote: 0,
         table: None,
+        aligns: Vec::new(),
+        notes: Notes::default(),
+        note: false,
         in_rendered_image: false,
         item_fresh: false,
         resolve,
@@ -701,17 +857,24 @@ fn cell_layouts(
     cr: &cairo::Context,
     row: &[String],
     widths: &[f64],
+    aligns: &[Alignment],
     header: bool,
     scale: f64,
 ) -> Vec<pango::Layout> {
     let font = scaled_font(if header { TABLE_HEAD_FONT } else { TABLE_FONT }, scale);
     row.iter()
         .zip(widths)
-        .map(|(cell, width)| {
+        .enumerate()
+        .map(|(i, (cell, width))| {
             let layout = pangocairo::functions::create_layout(cr);
             layout.set_font_description(Some(&font));
             layout.set_width(((width - 2.0 * CELL_PAD).max(1.0) * pango::SCALE as f64) as i32);
             layout.set_wrap(pango::WrapMode::WordChar);
+            layout.set_alignment(match aligns.get(i) {
+                Some(Alignment::Right) => pango::Alignment::Right,
+                Some(Alignment::Center) => pango::Alignment::Center,
+                _ => pango::Alignment::Left,
+            });
             layout.set_text(cell);
             layout
         })
@@ -824,7 +987,7 @@ fn draw_table(
     let x0 = page.margin + indent;
     let widths = column_widths(cr, table, (page.content_w() - indent).max(1.0), page.font_scale);
     let header = table.rows.first().map(|row| {
-        let layouts = cell_layouts(cr, row, &widths, true, page.font_scale);
+        let layouts = cell_layouts(cr, row, &widths, &table.aligns, true, page.font_scale);
         let height = row_height(&layouts);
         (layouts, height)
     });
@@ -837,7 +1000,7 @@ fn draw_table(
                 None => continue,
             }
         } else {
-            let layouts = cell_layouts(cr, row, &widths, false, page.font_scale);
+            let layouts = cell_layouts(cr, row, &widths, &table.aligns, false, page.font_scale);
             let height = row_height(&layouts);
             (layouts, height)
         };
@@ -907,10 +1070,30 @@ mod tests {
     }
 
     #[test]
+    fn footnotes_alerts_and_small_text_are_exported() {
+        let md = "> [!TIP]\n> Body.\n\nA[^x] H<sub>2</sub>O <sup>open **b**\n\n[^x]: The note.\n\nAfter.\n";
+        let blocks = markdown_blocks(md, &|_| None);
+        let texts: Vec<&str> = blocks.iter().map(|b| b.text.as_str()).collect();
+        assert!(texts[0].contains("<b>Tip</b>"), "{texts:?}");
+        assert!(texts[2].starts_with("A<sup>1</sup> H<sub>2</sub>O"), "{texts:?}");
+        // The unpaired tag is text, and leaves the markup after it balanced.
+        assert!(texts[2].ends_with("&lt;sup&gt;</span>open <b>b</b>"), "{texts:?}");
+        assert_eq!(texts[3], "<sup>1</sup> The note.");
+        assert_eq!((blocks[3].font, blocks[4].font), (NOTE_FONT, BODY_FONT));
+        for text in &texts {
+            assert!(pango::parse_markup(text, '\0').is_ok(), "{text}");
+        }
+
+        let html = html_document("T", md, Content::Markdown { resolve: &|_| None });
+        assert!(html.contains("<blockquote class=\"markdown-alert-tip\">\n<p class=\"alert-title\">Tip</p>"), "{html}");
+        assert!(html.contains("footnote-definition-label\">1</sup>"), "{html}");
+    }
+
+    #[test]
     fn loose_list_items_keep_their_text_beside_the_marker() {
         let blocks = texts("- one\n\n- two\n\n1. first\n\n2. second\n\n- [x] done\n\n- [ ] todo\n");
         let lines: Vec<&str> = blocks.iter().map(|(t, _)| t.as_str()).collect();
-        assert_eq!(lines, ["• one", "• two", "1. first", "2. second", "• ☑ done", "• ☐ todo"]);
+        assert_eq!(lines, ["• one", "• two", "1. first", "2. second", "☑ done", "☐ todo"]);
         // A second paragraph of an item still gets its own line.
         assert_eq!(texts("- one\n\n  more\n")[0].0, "• one\nmore");
     }

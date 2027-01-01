@@ -787,13 +787,13 @@ impl App {
                 .paragraph_background("#7fa07a2e")
                 .build(),
         );
-        let preview = gtk4::TextView::with_buffer(&preview_buffer);
+        let preview: gtk4::TextView = crate::blocks::PreviewView::new(&preview_buffer).upcast();
         preview.set_editable(false);
         preview.set_cursor_visible(false);
         preview.set_wrap_mode(gtk4::WrapMode::WordChar);
         preview.add_css_class("preview-view");
-        preview.set_left_margin(12);
-        preview.set_right_margin(12);
+        preview.set_left_margin(crate::blocks::VIEW_MARGIN);
+        preview.set_right_margin(crate::blocks::VIEW_MARGIN);
         preview.set_top_margin(10);
         preview.set_bottom_margin(10);
         let preview_scroll = gtk4::ScrolledWindow::builder()
@@ -3672,8 +3672,8 @@ impl App {
                 }
             }
         }
-        // Before the splice, so new list lines are laid out once.
-        preview::layout_list_tags(&self.preview);
+        // Before the splice, so new block lines are laid out once.
+        crate::blocks::layout_block_tags(&self.preview);
         preview::splice(&live, &scratch);
         {
             let (start, end) = live.bounds();
@@ -7281,6 +7281,9 @@ impl App {
         let colors = theme::tags(theme, dark);
         highlight::retint(&self.buffer, colors);
         preview::retint(&self.preview.buffer(), colors);
+        if let Some(view) = self.preview.downcast_ref::<crate::blocks::PreviewView>() {
+            view.set_colors(colors);
+        }
     }
 
     /// How far "Fit preview to width" shrinks the preview: the panel's width
@@ -7345,7 +7348,7 @@ impl App {
         let state = self.clone();
         glib::idle_add_local_once(move || {
             state.update_gutter();
-            preview::layout_list_tags(&state.preview);
+            crate::blocks::layout_block_tags(&state.preview);
             if images_changed && state.preview_visible() {
                 state.schedule_preview();
             } else {

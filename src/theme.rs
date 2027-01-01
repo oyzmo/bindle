@@ -40,6 +40,8 @@ pub struct Tags {
     pub boolean: &'static str,
     pub comment: &'static str,
     pub section: &'static str,
+    /// Preview: the bar and title of a `[!CAUTION]` alert.
+    pub caution: &'static str,
     /// Preview: block quotes and the `dim` tag (heading disclosure markers).
     pub dim: &'static str,
     /// Preview: background behind inline code, as (colour, alpha).
@@ -63,6 +65,7 @@ const STOCK: Tags = Tags {
     boolean: "#9141ac",
     comment: "#86868a",
     section: "#e66100",
+    caution: "#e01b24",
     dim: "#808080",
     code_bg: ("#808080", 0.16),
     viewport: "#3584e4",
@@ -82,6 +85,7 @@ const BINDLE_LIGHT: Tags = Tags {
     boolean: "#7A4A7C",
     comment: "#7A6250",
     section: "#9A4F22",
+    caution: "#A3352B",
     dim: "#7A6250",
     code_bg: ("#8A6A50", 0.14),
     // Sage hover: plain sage is only ~2.7:1 on cream.
@@ -95,14 +99,15 @@ const BINDLE_DARK: Tags = Tags {
     marker: "#E0985E",
     code: "#7FC4A4",
     link: "#8FBEDC",
-    url: "#A08D78",
+    url: "#AE9B86",
     key: "#8FBEDC",
     string: "#7FC4A4",
     number: "#E0985E",
     boolean: "#C89BC9",
-    comment: "#A08D78",
+    comment: "#AE9B86",
     section: "#E0985E",
-    dim: "#A08D78",
+    caution: "#E88A7D",
+    dim: "#AE9B86",
     code_bg: ("#F4E7D3", 0.10),
     viewport: "#9BBA95",
 };
@@ -312,11 +317,33 @@ mod tests {
                 ("boolean", t.boolean),
                 ("comment", t.comment),
                 ("section", t.section),
+                ("caution", t.caution),
                 ("dim", t.dim),
             ];
             for (name, color) in checked {
                 let ratio = contrast(color, bg);
                 assert!(ratio >= 4.5, "{name} {color} on {bg} is only {ratio:.2}:1");
+            }
+        }
+    }
+
+    /// Code blocks in the preview draw these on the code panel, which is a
+    /// shade off the view surface.
+    #[test]
+    fn code_colors_clear_aa_on_the_code_panel() {
+        for (dark, bg) in [(false, "#FDF9F1"), (true, "#251A14")] {
+            let t = tags(Theme::Bindle, dark);
+            let (over, alpha) = t.code_bg;
+            let mix: String = [1, 3, 5]
+                .iter()
+                .map(|&i| {
+                    let part = |c: &str| u8::from_str_radix(&c[i..i + 2], 16).unwrap() as f32;
+                    format!("{:02X}", (part(over) * alpha + part(bg) * (1.0 - alpha)).round() as u8)
+                })
+                .collect();
+            for color in [t.marker, t.key, t.string, t.number, t.boolean, t.comment, t.section, t.dim] {
+                let ratio = contrast(color, &format!("#{mix}"));
+                assert!(ratio >= 4.5, "{color} on #{mix} is only {ratio:.2}:1");
             }
         }
     }

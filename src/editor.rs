@@ -143,11 +143,8 @@ pub struct Heading {
 }
 
 pub fn headings(text: &str) -> Vec<Heading> {
-    use pulldown_cmark::{Event, Options, Parser, Tag};
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_TABLES);
-    options.insert(Options::ENABLE_STRIKETHROUGH);
-    options.insert(Options::ENABLE_TASKLISTS);
+    use pulldown_cmark::{Event, Parser, Tag};
+    let options = crate::export::parser_options();
     let mut found = Vec::new();
     // Byte → char offsets, walked forward once since events come in order.
     let (mut byte, mut chars) = (0usize, 0usize);

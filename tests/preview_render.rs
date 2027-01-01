@@ -491,7 +491,7 @@ fn a_loose_list_item_keeps_its_paragraphs_apart() {
     let text = buffer.slice(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
     // Both paragraphs used to run into one line: "• firstsecond".
     assert!(text.contains("• first\n\n  second"), "{text:?}");
-    assert!(text.contains("• ☐ task\n\n  more"), "{text:?}");
+    assert!(text.contains("☐ task\n\n  more"), "{text:?}");
 }
 
 #[test]
@@ -538,13 +538,13 @@ fn list_lines_carry_their_indent() {
     preview::setup_tags(&buffer);
     let md = "9. nine\nsoft\n10. ten\n    - nested\n\nafter\n";
     preview::render(&buffer, md, None, false, None, None);
-    preview::layout_list_tags(&view);
+    bindle::blocks::layout_block_tags(&view);
     let text = buffer.slice(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
     assert_eq!(text, "9. nine\nsoft\n10. ten\n    • nested\n\nafter\n");
 
     let li = |line: i32| {
         let tags = buffer.iter_at_line(line).unwrap().tags();
-        tags.into_iter().find(|t| t.name().is_some_and(|n| n.starts_with("li|")))
+        tags.into_iter().find(|t| t.name().is_some_and(|n| n.starts_with("blk|")))
     };
     let (nine, soft, ten, nested) = (li(0).unwrap(), li(1).unwrap(), li(2).unwrap(), li(3).unwrap());
     // The text of all three lines of the outer list starts at one x.
@@ -560,4 +560,69 @@ fn list_lines_carry_their_indent() {
     let marker = buffer.tag_table().lookup("list-marker").unwrap();
     assert!(buffer.iter_at_offset(0).has_tag(&marker));
     assert!(!buffer.iter_at_offset(3).has_tag(&marker));
+}
+
+fn rendered_text(md: &str) -> (gtk4::TextBuffer, String) {
+    let buffer = gtk4::TextBuffer::new(None);
+    preview::setup_tags(&buffer);
+    preview::render(&buffer, md, None, false, None, None);
+    let text = buffer.slice(&buffer.start_iter(), &buffer.end_iter(), true).to_string();
+    (buffer, text)
+}
+
+fn has_tag(buffer: &gtk4::TextBuffer, text: &str, needle: &str, tag: &str) -> bool {
+    let chars: Vec<char> = text.chars().collect();
+    let at = find_char_offset(&chars, needle);
+    buffer.iter_at_offset(at).tags().iter().any(|t| t.name().is_some_and(|n| n == tag))
+}
+
+#[test]
+fn table_columns_follow_their_alignment() {
+    if gtk4::init().is_err() {
+        return;
+    }
+    let (_, text) = rendered_text("| Name | Count | Mid |\n|:--|--:|:-:|\n| a | 5 | x |\n| b | 120 | y |\n");
+    assert!(text.contains("a    │     5 │  x"), "{text}");
+    assert!(text.contains("b    │   120 │  y"), "{text}");
+}
+
+#[test]
+fn alerts_footnotes_and_small_text() {
+    if gtk4::init().is_err() {
+        return;
+    }
+    let md = "> [!NOTE]\n> Body.\n\nRef[^b] and[^a] H<sub>2</sub>O <sup>open\n\n[^a]: First.\n[^b]: Second.\n";
+    let (buffer, text) = rendered_text(md);
+    // A title instead of the marker, straight above the alert's text.
+    assert!(text.starts_with("Note\nBody.\n\n"), "{text:?}");
+    // Numbered by first reference; an unclosed tag stays visible.
+    assert!(text.contains("Ref1 and2 H2O <sup>open\n\n2. First.\n1. Second.\n"), "{text:?}");
+    assert!(has_tag(&buffer, &text, "1 and", "footnote"));
+    assert!(has_tag(&buffer, &text, "2O", "sub"));
+    assert!(!has_tag(&buffer, &text, "O <", "sub"));
+    assert!(!has_tag(&buffer, &text, "open", "sup"));
+}
+
+#[test]
+fn code_blocks_are_highlighted_and_done_tasks_dimmed() {
+    if gtk4::init().is_err() {
+        return;
+    }
+    let (buffer, text) = rendered_text("```json\n{\"k\": 12}\n```\n\n- [x] done\n  - sub\n- [ ] todo\n");
+    assert!(has_tag(&buffer, &text, "12", "hl-number"));
+    assert!(text.contains("☑ done\n    • sub\n☐ todo"), "{text:?}");
+    assert!(has_tag(&buffer, &text, "done", "dim"));
+    assert!(!has_tag(&buffer, &text, "sub", "dim"));
+    assert!(!has_tag(&buffer, &text, "todo", "dim"));
+}
+
+#[test]
+fn splice_keeps_block_tags_on_images_and_quotes() {
+    if gtk4::init().is_err() {
+        return;
+    }
+    assert_splice_matches_full_render(
+        "> quoted\n\n- [ ] a\n- b\n\n```sh\necho 1\n```\n",
+        "> [!TIP]\n> quoted\n\n- [x] a\n- b\n\n```json\necho 1\n```\n",
+    );
 }

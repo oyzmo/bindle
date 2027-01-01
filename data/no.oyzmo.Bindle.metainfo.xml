@@ -46,9 +46,16 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.46.0" date="2027-01-01">
+    <release version="1.47.0" date="2027-01-01">
       <description>
-        <p>Lists are easier to read in the preview: numbers and bullets stand out, wrapped lines line up under the item's text, and items have a little space between them</p>
+        <ul>
+          <li>Lists are easier to read in the preview: numbers and bullets stand out, wrapped lines line up under the item's text, and items have a little space between them</li>
+          <li>Code blocks in the preview sit on a full-width panel, with colours for shell, JSON, YAML, TOML and XML</li>
+          <li>Quotes have a bar down the side, and notes, tips and warnings (&gt; [!NOTE]) get their own title and colour</li>
+          <li>Footnotes work in the preview and in HTML, PDF and ODT export</li>
+          <li>Table columns follow their left, centre or right alignment in the preview and PDF</li>
+          <li>Task lists show just the checkbox, with finished tasks dimmed; subscript, superscript and key names are shown properly</li>
+        </ul>
       </description>
     </release>
     <release version="1.45.5" date="2026-12-19">

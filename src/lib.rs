@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod blocks;
 pub mod bundle;
 pub mod changelog;
 pub mod cleanup;

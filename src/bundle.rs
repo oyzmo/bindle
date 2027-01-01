@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use pulldown_cmark::{Event, Options, Parser, Tag};
+use pulldown_cmark::{Event, Parser, Tag};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
@@ -556,10 +556,7 @@ pub fn write_into_assets(name: &str, bytes: &[u8], assets: &Path) -> io::Result<
 /// link targets — in order. Web URLs, anchors and the like are skipped;
 /// whether a destination actually resolves to a file is the caller's problem.
 pub fn local_asset_dests(markdown: &str) -> Vec<String> {
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_TABLES);
-    options.insert(Options::ENABLE_STRIKETHROUGH);
-    options.insert(Options::ENABLE_TASKLISTS);
+    let options = crate::export::parser_options();
     let mut out: Vec<String> = Vec::new();
     for event in Parser::new_ext(markdown, options) {
         let dest = match event {
@@ -718,10 +715,7 @@ pub fn rewrite_asset_dests(markdown: &str, renames: &[(String, String)]) -> Stri
     if renames.is_empty() {
         return markdown.to_string();
     }
-    let mut options = Options::empty();
-    options.insert(Options::ENABLE_TABLES);
-    options.insert(Options::ENABLE_STRIKETHROUGH);
-    options.insert(Options::ENABLE_TASKLISTS);
+    let options = crate::export::parser_options();
     // Byte spans of destinations as written, with their replacements.
     let mut spans: Vec<(usize, usize, String)> = Vec::new();
     // Code blocks, so the definition scan below can leave their text alone.
