@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use gtk4::{gdk_pixbuf, gio, glib, pango};
-use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
 
 /// What the exported document contains. `Markdown` gets rendered structure;
 /// `Plain` is emitted verbatim in monospace (TXT/NFO/JSON/YAML/TOML).
@@ -48,16 +48,25 @@ pub(crate) struct Notes(HashMap<String, usize>);
 impl Notes {
     pub fn number(&mut self, label: &str) -> usize {
         let next = self.0.len() + 1;
-        *self.0.entry(label.to_string()).or_insert(next)
+        *self.0.entry(note_key(label)).or_insert(next)
     }
 }
 
-/// `text` in raised or lowered digits, for table cells, which hold plain
-/// characters only. Text with anything but digits is returned as it is.
+/// What a footnote label is matched by. pulldown-cmark pairs `[^Note]` with
+/// `[^note]:` but hands out each label as written. Lower- then uppercase
+/// approximates its case folding (ẞ, ß and ss are one).
+pub(crate) fn note_key(label: &str) -> String {
+    label.to_lowercase().to_uppercase()
+}
+
+/// `text` in raised or lowered digits and signs, for the preview's table
+/// cells, which hold plain characters only. Text with anything else in it is
+/// returned as it is.
 pub(crate) fn script_digits(text: &str, raised: bool) -> String {
-    let set: Vec<char> = if raised { "⁰¹²³⁴⁵⁶⁷⁸⁹" } else { "₀₁₂₃₄₅₆₇₈₉" }.chars().collect();
-    let digits: Option<String> = text.chars().map(|c| c.to_digit(10).map(|d| set[d as usize])).collect();
-    digits.unwrap_or_else(|| text.to_string())
+    let set = if raised { "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻" } else { "₀₁₂₃₄₅₆₇₈₉₊₋₋" };
+    let small: Option<String> =
+        text.chars().map(|c| "0123456789+-−".chars().position(|p| p == c).and_then(|i| set.chars().nth(i))).collect();
+    small.unwrap_or_else(|| text.to_string())
 }
 
 /// An inline HTML tag that is rendered rather than shown as source.
@@ -137,7 +146,8 @@ kbd { font-family: monospace; font-size: 0.88em; padding: 0.1em 0.4em;
       border: 1px solid #00000030; border-radius: 4px; }
 sub, sup { line-height: 0; }
 .footnote-definition { font-size: 0.88em; margin: 0.4em 0; }
-.footnote-definition p { display: inline; }
+/* Only the first paragraph sits beside the number. */
+.footnote-definition > sup + p { display: inline; }
 img { max-width: 100%; }
 table { border-collapse: collapse; }
 th, td { border: 1px solid #00000030; padding: 0.3em 0.7em; }
@@ -220,7 +230,13 @@ fn data_uri(bytes: &[u8]) -> Option<String> {
 pub fn html_document(title: &str, text: &str, content: Content) -> String {
     let body = match content {
         Content::Markdown { resolve } => {
+            // push_html numbers and links notes by their exact label: give
+            // every spelling of one the first spelling met.
+            let mut labels: HashMap<String, CowStr> = HashMap::new();
+            let mut same = |label: CowStr<'_>| labels.entry(note_key(&label)).or_insert(label.into_static()).clone();
             let events = Parser::new_ext(text, parser_options()).map(|event| match event {
+                Event::FootnoteReference(label) => Event::FootnoteReference(same(label)),
+                Event::Start(Tag::FootnoteDefinition(label)) => Event::Start(Tag::FootnoteDefinition(same(label))),
                 Event::Start(Tag::Image { link_type, dest_url, title, id })
                     if is_local(&dest_url) =>
                 {
@@ -320,7 +336,7 @@ fn scaled_font(desc: &str, scale: f64) -> pango::FontDescription {
 const CELL_PAD: f64 = 5.0;
 const HEADING_FONTS: [&str; 4] = ["Sans Bold 19", "Sans Bold 15", "Sans Bold 12.5", "Sans Bold 11"];
 
-/// A table's plain cell text, first row the header. Column widths and line
+/// A table's cells as pango markup, first row the header. Column widths and line
 /// wrapping are decided at draw time, where the page geometry is known.
 struct TableData {
     rows: Vec<Vec<String>>,
@@ -443,7 +459,7 @@ impl Builder<'_> {
         }
         if let Some(rows) = &mut self.table {
             if let Some(cell) = rows.last_mut().and_then(|r| r.last_mut()) {
-                cell.push_str(text);
+                cell.push_str(&escape_markup(text));
             }
             return;
         }
@@ -466,14 +482,28 @@ impl Builder<'_> {
         }
     }
 
+    /// Open or close raised or lowered text. Cells carry it too, unlike
+    /// emphasis: without it `10<sup>6</sup>` would read 106.
+    fn script(&mut self, tag: &'static str, closer: &'static str, open: bool) {
+        if let Some(cell) = self.table.as_mut().and_then(|t| t.last_mut()).and_then(|r| r.last_mut()) {
+            cell.push_str(if open { tag } else { closer });
+        } else if open {
+            self.open(tag, closer);
+        } else {
+            self.close();
+        }
+    }
+
     fn run(&mut self, markdown: &str) {
         let events: Vec<Event> = Parser::new_ext(markdown, parser_options()).collect();
         let marks = html_marks(events.iter());
         for (event, mark) in events.into_iter().zip(marks) {
             match mark {
-                Some(HtmlMark::Open("sub")) => self.open("<sub>", "</sub>"),
-                Some(HtmlMark::Open("sup")) => self.open("<sup>", "</sup>"),
+                Some(HtmlMark::Open("sub")) => self.script("<sub>", "</sub>", true),
+                Some(HtmlMark::Open("sup")) => self.script("<sup>", "</sup>", true),
                 Some(HtmlMark::Open(_)) => self.open("<tt>", "</tt>"),
+                Some(HtmlMark::Close("sub")) => self.script("<sub>", "</sub>", false),
+                Some(HtmlMark::Close("sup")) => self.script("<sup>", "</sup>", false),
                 Some(HtmlMark::Close(_)) => self.close(),
                 None => {}
             }
@@ -483,13 +513,9 @@ impl Builder<'_> {
             match event {
                 Event::FootnoteReference(label) => {
                     let n = self.notes.number(&label).to_string();
-                    if self.table.is_some() {
-                        self.push_text(&script_digits(&n, true));
-                    } else {
-                        self.open("<sup>", "</sup>");
-                        self.push_text(&n);
-                        self.close();
-                    }
+                    self.script("<sup>", "</sup>", true);
+                    self.push_text(&n);
+                    self.script("<sup>", "</sup>", false);
                 }
                 Event::Start(tag) => self.start(tag),
                 Event::End(tag) => self.end(tag),
@@ -875,7 +901,7 @@ fn cell_layouts(
                 Some(Alignment::Center) => pango::Alignment::Center,
                 _ => pango::Alignment::Left,
             });
-            layout.set_text(cell);
+            layout.set_markup(cell);
             layout
         })
         .collect()
@@ -901,7 +927,7 @@ fn column_widths(cr: &cairo::Context, table: &TableData, avail: f64, scale: f64)
         for (i, cell) in row.iter().enumerate() {
             let layout = pangocairo::functions::create_layout(cr);
             layout.set_font_description(Some(if r == 0 { &head } else { &body }));
-            layout.set_text(cell);
+            layout.set_markup(cell);
             natural[i] = natural[i].max(layout.pixel_size().0 as f64 + 2.0 * CELL_PAD);
         }
     }
@@ -1234,6 +1260,35 @@ mod tests {
         assert!(blocks.iter().all(|b| b.image.is_none()), "no image block may escape the table");
         let table = blocks.iter().find_map(|b| b.table.as_ref()).expect("table block");
         assert_eq!(table.rows[1], vec!["🖼 cat", "Tom"]);
+    }
+
+    /// Dropping the tags alone would turn 10⁶ into 106.
+    #[test]
+    fn raised_and_lowered_text_in_table_cells_is_kept() {
+        let md = "| A & B | C |\n| - | - |\n| 10<sup>-6</sup> x<sup>*n*</sup>[^a] | H<sub>2</sub>O a<b |\n\n[^a]: N.\n";
+        let blocks = markdown_blocks(md, &|_| None);
+        let table = blocks.iter().find_map(|b| b.table.as_ref()).expect("table block");
+        assert_eq!(table.rows[0][0], "A &amp; B");
+        assert_eq!(table.rows[1], vec!["10<sup>-6</sup> x<sup>n</sup><sup>1</sup>", "H<sub>2</sub>O a&lt;b"]);
+        for cell in table.rows.iter().flatten() {
+            assert!(pango::parse_markup(cell, '\0').is_ok(), "{cell}");
+        }
+        assert_eq!(script_digits("-6", true), "⁻⁶");
+        assert_eq!(script_digits("+2", false), "₊₂");
+        assert_eq!(script_digits("n1", true), "n1");
+    }
+
+    #[test]
+    fn footnote_labels_match_whatever_their_case() {
+        let md = "A[^Note] b[^other].\n\n[^note]: First.\n\n    Second.\n\n[^OTHER]: Other.\n";
+        let blocks = markdown_blocks(md, &|_| None);
+        assert_eq!(blocks[0].text, "A<sup>1</sup> b<sup>2</sup>.");
+        assert_eq!(blocks[1].text, "<sup>1</sup> First.");
+        assert_eq!(blocks[3].text, "<sup>2</sup> Other.");
+        let html = html_document("T", md, Content::Markdown { resolve: &|_| None });
+        assert!(html.contains("href=\"#Note\">1</a>") && html.contains("id=\"Note\"><sup class=\"footnote-definition-label\">1</sup>"), "{html}");
+        // What the stylesheet's `sup + p` relies on.
+        assert!(html.contains("2</sup><p>Other.") || html.contains("2</sup>\n<p>Other."), "{html}");
     }
 
     #[test]

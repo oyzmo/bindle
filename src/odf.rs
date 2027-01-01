@@ -1563,6 +1563,47 @@ struct TableOut {
     flat: bool,
 }
 
+/// What each footnote is shown with, by `export::note_key`. Word processors
+/// number the real notes themselves, in the order the body refers to them, so
+/// only those get numbers. The notes listed at the end (`order` holds every
+/// definition) get letters, which can't be taken for one of them.
+fn note_markers(body: &[Event], order: &[String]) -> HashMap<String, String> {
+    let mut markers = HashMap::new();
+    // Alt text drops its references.
+    let mut images = 0;
+    for event in body {
+        match event {
+            Event::Start(Tag::Image { .. }) => images += 1,
+            Event::End(TagEnd::Image) => images -= 1,
+            Event::FootnoteReference(label) if images == 0 => {
+                let next = markers.len() + 1;
+                markers.entry(export::note_key(label)).or_insert_with(|| next.to_string());
+            }
+            _ => {}
+        }
+    }
+    let mut listed = 0;
+    for key in order {
+        if !markers.contains_key(key) {
+            markers.insert(key.clone(), letters(listed));
+            listed += 1;
+        }
+    }
+    markers
+}
+
+/// 0 → a, 25 → z, 26 → aa.
+fn letters(mut n: usize) -> String {
+    let mut out = String::new();
+    loop {
+        out.insert(0, (b'a' + (n % 26) as u8) as char);
+        if n < 26 {
+            return out;
+        }
+        n = n / 26 - 1;
+    }
+}
+
 struct OdtWriter<'a> {
     resolve: &'a dyn Fn(&str) -> Option<Vec<u8>>,
     body: String,
@@ -1581,10 +1622,11 @@ struct OdtWriter<'a> {
     /// Open `text:a` elements; an image that can't be embedded must not
     /// become a link inside one (a badge: `[![build](….svg)](ci)`).
     links: usize,
-    /// Footnote texts by label, taken out of the document's flow: ODF keeps
+    /// Footnote texts by `export::note_key`, taken out of the document's flow: ODF keeps
     /// a note inside the sentence that refers to it.
     notes: HashMap<String, Vec<Event<'static>>>,
-    numbers: export::Notes,
+    /// What each note is shown with, by the same key (`note_markers`).
+    markers: HashMap<String, String>,
     in_note: bool,
 }
 
@@ -1648,7 +1690,9 @@ impl OdtWriter<'_> {
         let mut note: Option<(String, Vec<Event<'static>>)> = None;
         for event in Parser::new_ext(markdown, export::parser_options()) {
             match event {
-                Event::Start(Tag::FootnoteDefinition(label)) => note = Some((label.to_string(), Vec::new())),
+                Event::Start(Tag::FootnoteDefinition(label)) => {
+                    note = Some((export::note_key(&label), Vec::new()))
+                },
                 Event::End(TagEnd::FootnoteDefinition) => {
                     if let Some((label, events)) = note.take() {
                         order.push(label.clone());
@@ -1661,11 +1705,12 @@ impl OdtWriter<'_> {
                 },
             }
         }
+        self.markers = note_markers(&body, &order);
         self.events(body);
         // Notes nothing (or only another note) refers to would be lost.
         for label in order {
             if let Some(events) = self.notes.remove(&label) {
-                let n = self.numbers.number(&label);
+                let n = self.marker(&label);
                 self.open_para("Text_20_body");
                 self.text(&format!("[{n}] "));
                 self.in_note = true;
@@ -1691,16 +1736,21 @@ impl OdtWriter<'_> {
         }
     }
 
+    fn marker(&self, key: &str) -> String {
+        self.markers.get(key).cloned().unwrap_or_default()
+    }
+
     /// A reference to a footnote: the first one carries the note itself,
     /// further ones point at it. ODF has no notes inside notes.
     fn footnote(&mut self, label: &str) {
         self.ensure_para();
-        let n = self.numbers.number(label);
-        let events = if self.in_note { None } else { self.notes.remove(label) };
+        let key = export::note_key(label);
+        let n = self.marker(&key);
+        let events = if self.in_note { None } else { self.notes.remove(&key) };
         let Some(events) = events else {
             self.raw("<text:span text:style-name=\"Sup\">");
             if self.in_note {
-                self.text(&n.to_string());
+                self.text(&n);
             } else {
                 self.raw(&format!(
                     "<text:note-ref text:note-class=\"footnote\" text:reference-format=\"text\" \
@@ -2016,7 +2066,7 @@ pub fn write_odt(path: &Path, title: &str, text: &str, content: Content) -> Resu
                 tables: 0,
                 links: 0,
                 notes: HashMap::new(),
-                numbers: export::Notes::default(),
+                markers: HashMap::new(),
                 in_note: false,
             };
             w.run(text);
@@ -2137,6 +2187,24 @@ mod tests {
     fn a_web_image_inside_a_link_does_not_nest_links() {
         let back = round_trip("[![build](https://x.test/badge.svg)](https://x.test/ci)\n", "badge");
         assert_eq!(back, "[build](https://x.test/ci)\n");
+    }
+
+    #[test]
+    fn footnote_labels_match_whatever_their_case() {
+        assert_eq!(round_trip("Text[^Note].\n\n[^note]: Body.\n", "notecase"), "Text[^1].\n\n[^1]: Body.\n");
+    }
+
+    /// LibreOffice numbers the real notes itself: a=1, c=2. The note only
+    /// another note refers to must not be called 2 as well.
+    #[test]
+    fn notes_within_notes_do_not_take_a_number() {
+        let md = "One[^a] two[^c].\n\n[^a]: See[^b] and[^c].\n\n[^b]: Inner.\n\n[^c]: Last.\n";
+        let back = round_trip(md, "notenest");
+        assert!(back.starts_with("One[^1] two[^2]."), "{back}");
+        assert!(back.contains("[a\\] Inner.") || back.contains("[a] Inner."), "{back}");
+        assert!(back.contains("[^1]: See<sup>a</sup> and<sup>2</sup>.") || back.contains("[^1]: Seea and2."), "{back}");
+        assert!(back.contains("[^2]: Last."), "{back}");
+        assert_eq!([0, 25, 26, 701, 702].map(letters), ["a", "z", "aa", "zz", "aaa"]);
     }
 
     #[test]

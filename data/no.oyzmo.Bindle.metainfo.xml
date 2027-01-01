@@ -46,7 +46,7 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.47.0" date="2027-01-01">
+    <release version="1.47.1" date="2027-01-01">
       <description>
         <ul>
           <li>Lists are easier to read in the preview: numbers and bullets stand out, wrapped lines line up under the item's text, and items have a little space between them</li>
@@ -55,6 +55,7 @@
           <li>Footnotes work in the preview and in HTML, PDF and ODT export</li>
           <li>Table columns follow their left, centre or right alignment in the preview and PDF</li>
           <li>Task lists show just the checkbox, with finished tasks dimmed; subscript, superscript and key names are shown properly</li>
+          <li>Raised and lowered numbers in tables, such as 10⁻⁶, are kept in the preview, PDF and print</li>
         </ul>
       </description>
     </release>
