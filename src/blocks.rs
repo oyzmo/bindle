@@ -81,9 +81,9 @@ pub struct Geometry {
 
 /// Size the block tags for the font `view` draws with: wrapped lines hang
 /// under their item's text, a nested list starts where that text does, and
-/// numbers line up on their last digit. Call after a render and after a font
-/// change; tags already right are left alone, since setting one re-lays out
-/// every line it covers.
+/// numbers line up on their last digit. Call after a render; a font change is
+/// noticed by `PreviewView` itself. Tags already right are left alone, since
+/// setting one re-lays out every line it covers.
 pub fn layout_block_tags(view: &gtk4::TextView) {
     let mut widths: HashMap<(String, bool), i32> = HashMap::new();
     let mut measure = |text: &str, marker: bool| -> i32 {
@@ -169,6 +169,7 @@ pub fn layout_block_tags(view: &gtk4::TextView) {
     }
     if let Some(view) = view.downcast_ref::<PreviewView>() {
         view.imp().geometry.replace(geometry);
+        view.imp().font_serial.set(view.pango_context().serial());
     }
 }
 
@@ -184,6 +185,8 @@ mod imp {
         /// Per block tag, by address: tags live as long as their table.
         pub geometry: RefCell<HashMap<usize, Geometry>>,
         pub colors: Cell<Option<&'static Tags>>,
+        /// Serial of the pango context the block tags were measured with.
+        pub font_serial: Cell<u32>,
     }
 
     #[glib::object_subclass]
@@ -200,6 +203,7 @@ mod imp {
         // In buffer coordinates, like everything `line_yrange` reports.
         fn snapshot_layer(&self, layer: gtk4::TextViewLayer, snapshot: gtk4::Snapshot) {
             if layer == gtk4::TextViewLayer::BelowText {
+                self.check_font();
                 self.draw_blocks(&snapshot);
             }
             self.parent_snapshot_layer(layer, snapshot);
@@ -207,6 +211,23 @@ mod imp {
     }
 
     impl PreviewView {
+        /// Measure the indents again once a new font is in effect. New CSS
+        /// (or a new desktop text size) reaches the pango context on some
+        /// later frame, so whoever changed it can't tell when to measure;
+        /// the frame drawn with it can. On an idle, as tags must not change
+        /// while drawing.
+        fn check_font(&self) {
+            let serial = self.obj().pango_context().serial();
+            if self.font_serial.replace(serial) != serial {
+                let view = self.obj().downgrade();
+                glib::idle_add_local_once(move || {
+                    if let Some(view) = view.upgrade() {
+                        layout_block_tags(view.upcast_ref());
+                    }
+                });
+            }
+        }
+
         fn line_geometry(&self, iter: &gtk4::TextIter) -> Option<Geometry> {
             let geometry = self.geometry.borrow();
             iter.tags().iter().find_map(|t| geometry.get(&(t.as_ptr() as usize)).cloned())

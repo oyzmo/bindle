@@ -416,8 +416,9 @@ struct Builder<'a> {
     table: Option<Vec<Vec<String>>>,
     aligns: Vec<Alignment>,
     notes: Notes,
-    /// Inside a footnote's text.
-    note: bool,
+    /// How many footnotes deep the text is: one can be defined in a list or
+    /// quote inside another.
+    note: usize,
     /// Alt text of an image that got its own block is dropped.
     in_rendered_image: bool,
     /// The current line holds only a list item's marker so far. The item's
@@ -449,7 +450,7 @@ impl Builder<'_> {
             trimmed
         };
         self.blocks.push(Block::text(body, self.font, self.indent, self.space));
-        self.font = if self.note { NOTE_FONT } else { BODY_FONT };
+        self.font = if self.note > 0 { NOTE_FONT } else { BODY_FONT };
         self.space = 8.0;
     }
 
@@ -564,7 +565,7 @@ impl Builder<'_> {
     fn start(&mut self, tag: Tag) {
         match tag {
             Tag::Paragraph => {
-                if self.lists.is_empty() && !(self.note && self.item_fresh) {
+                if self.lists.is_empty() && !(self.note > 0 && self.item_fresh) {
                     self.flush();
                 } else if !self.cur.is_empty() && !self.item_fresh {
                     self.cur.push('\n');
@@ -601,7 +602,7 @@ impl Builder<'_> {
             }
             Tag::FootnoteDefinition(label) => {
                 self.flush();
-                self.note = true;
+                self.note += 1;
                 self.font = NOTE_FONT;
                 self.space = 4.0;
                 let n = self.notes.number(&label);
@@ -693,8 +694,8 @@ impl Builder<'_> {
             }
             TagEnd::FootnoteDefinition => {
                 self.flush();
-                self.note = false;
-                self.font = BODY_FONT;
+                self.note = self.note.saturating_sub(1);
+                self.font = if self.note > 0 { NOTE_FONT } else { BODY_FONT };
             }
             TagEnd::List(_) => {
                 self.flush();
@@ -757,7 +758,7 @@ fn markdown_blocks(text: &str, resolve: &dyn Fn(&str) -> Option<Vec<u8>>) -> Vec
         table: None,
         aligns: Vec::new(),
         notes: Notes::default(),
-        note: false,
+        note: 0,
         in_rendered_image: false,
         item_fresh: false,
         resolve,
@@ -1093,6 +1094,17 @@ mod tests {
     fn texts(markdown: &str) -> Vec<(String, f64)> {
         let resolve = |_: &str| None;
         markdown_blocks(markdown, &resolve).into_iter().map(|b| (b.text, b.indent)).collect()
+    }
+
+    #[test]
+    fn a_note_inside_a_note_leaves_the_rest_small() {
+        let md = "A[^a] B[^b].\n\n[^a]: Intro\n\n    - [^b]: inner\n    - two\n\n    More.\n\nAfter.\n";
+        let blocks = markdown_blocks(md, &|_| None);
+        let font = |text: &str| blocks.iter().find(|b| b.text.contains(text)).expect(text).font;
+        for text in ["Intro", "inner", "two", "More."] {
+            assert_eq!(font(text), NOTE_FONT, "{text}");
+        }
+        assert_eq!(font("After."), BODY_FONT);
     }
 
     #[test]

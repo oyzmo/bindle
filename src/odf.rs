@@ -73,6 +73,32 @@ struct Fmt {
     italic: bool,
     strike: bool,
     code: bool,
+    script: Script,
+}
+
+/// Raised or lowered text.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+enum Script {
+    #[default]
+    None,
+    Sub,
+    Sup,
+}
+
+impl Script {
+    /// `style:text-position`: `super`, `sub` or a signed percentage, then
+    /// an optional font size.
+    fn parse(value: &str) -> Script {
+        match value.split_whitespace().next().unwrap_or_default() {
+            "super" => Script::Sup,
+            "sub" => Script::Sub,
+            rise => match rise.trim_end_matches('%').parse::<f64>() {
+                Ok(n) if n > 0.0 => Script::Sup,
+                Ok(n) if n < 0.0 => Script::Sub,
+                _ => Script::None,
+            },
+        }
+    }
 }
 
 /// Paragraph alignment, as far as a markdown table column can say it: left,
@@ -103,6 +129,7 @@ struct Style {
     italic: Option<bool>,
     strike: Option<bool>,
     font: Option<String>,
+    script: Option<Script>,
     align: Option<Align>,
 }
 
@@ -113,6 +140,7 @@ struct Resolved {
     italic: Option<bool>,
     strike: Option<bool>,
     mono: Option<bool>,
+    script: Option<Script>,
     heading: Option<u8>,
     quote: bool,
     pre: bool,
@@ -127,6 +155,7 @@ impl Resolved {
             italic: self.italic.unwrap_or(base.italic),
             strike: self.strike.unwrap_or(base.strike),
             code: self.mono.unwrap_or(base.code),
+            script: self.script.unwrap_or(base.script),
         }
     }
 }
@@ -198,6 +227,9 @@ impl Styles {
                     if let Some(v) = attr(&e, "style:text-line-through-style") {
                         s.strike = Some(v != "none");
                     }
+                    if let Some(v) = attr(&e, "style:text-position") {
+                        s.script = Some(Script::parse(&v));
+                    }
                     if let Some(v) = attr(&e, "style:font-name") {
                         s.font = Some(v);
                     }
@@ -254,6 +286,7 @@ impl Styles {
                 r.bold = r.bold.or(s.bold);
                 r.italic = r.italic.or(s.italic);
                 r.strike = r.strike.or(s.strike);
+                r.script = r.script.or(s.script);
                 if r.mono.is_none() {
                     r.mono = s.font.as_deref().map(|f| self.is_mono(f));
                 }
@@ -447,6 +480,9 @@ struct Importer<'s> {
     frames: Vec<Frame>,
     notes: Vec<String>,
     note_text: Vec<String>,
+    /// `text:id` of the note being read, and the number each one got.
+    note_id: Option<String>,
+    note_ids: HashMap<String, usize>,
     skip: usize,
     next_list_id: usize,
 }
@@ -467,6 +503,8 @@ fn to_markdown(content: &str, styles_xml: &str) -> Result<String, String> {
         frames: Vec::new(),
         notes: Vec::new(),
         note_text: Vec::new(),
+        note_id: None,
+        note_ids: HashMap::new(),
         skip: 0,
         next_list_id: 0,
     };
@@ -633,6 +671,19 @@ impl Importer<'_> {
                 }
             }
             b"draw:text-box" if !empty => self.containers.push(Container::TextBox),
+            b"text:note" => self.note_id = attr(e, "text:id"),
+            // Another reference to a note already read. One asking for the
+            // page or "above" keeps its text, as does one to a later note.
+            b"text:note-ref" if attr(e, "text:reference-format").is_none_or(|f| f == "text") => {
+                let n = attr(e, "text:ref-name").and_then(|id| self.note_ids.get(&id).copied());
+                if let (Some(n), Some(p)) = (n, self.paras.last_mut()) {
+                    p.runs.push(Inline::Raw(format!("[^{n}]")));
+                    p.last_space = false;
+                    if !empty {
+                        self.skip = 1;
+                    }
+                }
+            }
             b"text:note-body" if !empty => {
                 self.containers.push(Container::Note);
                 self.note_text.push(String::new());
@@ -701,6 +752,9 @@ impl Importer<'_> {
                 let text = self.note_text.pop().unwrap_or_default();
                 self.notes.push(text);
                 let n = self.notes.len();
+                if let Some(id) = self.note_id.take() {
+                    self.note_ids.insert(id, n);
+                }
                 if let Some(p) = self.paras.last_mut() {
                     p.runs.push(Inline::Raw(format!("[^{n}]")));
                     p.last_space = false;
@@ -1154,14 +1208,26 @@ enum Mark {
     Bold,
     Italic,
     Strike,
+    Sub,
+    Sup,
 }
 
 impl Mark {
-    fn token(self) -> &'static str {
+    fn opener(self) -> &'static str {
         match self {
             Mark::Bold => "**",
             Mark::Italic => "*",
             Mark::Strike => "~~",
+            Mark::Sub => "<sub>",
+            Mark::Sup => "<sup>",
+        }
+    }
+
+    fn closer(self) -> &'static str {
+        match self {
+            Mark::Sub => "</sub>",
+            Mark::Sup => "</sup>",
+            _ => self.opener(),
         }
     }
 }
@@ -1182,7 +1248,7 @@ fn render_inline(runs: &[Inline], mode: Mode) -> String {
     w.runs(runs);
     let closing: Vec<Mark> = w.open.drain(..).collect();
     for mark in closing.iter().rev() {
-        w.out.push_str(mark.token());
+        w.out.push_str(mark.closer());
     }
     let text = w.out.trim();
     if mode == Mode::Block {
@@ -1243,10 +1309,18 @@ impl InlineWriter {
         }
         let lead = s.len() - s.trim_start().len();
         self.pending.push_str(&s[..lead]);
-        let marks: Vec<Mark> = [(fmt.bold, Mark::Bold), (fmt.italic, Mark::Italic), (fmt.strike, Mark::Strike)]
-            .into_iter()
-            .filter_map(|(on, mark)| on.then_some(mark))
-            .collect();
+        // Sub/superscript first, so a bold exponent opens as `10<sup>**6**`:
+        // in `10**<sup>6` the stars would not count as emphasis.
+        let marks: Vec<Mark> = [
+            (fmt.script == Script::Sub, Mark::Sub),
+            (fmt.script == Script::Sup, Mark::Sup),
+            (fmt.bold, Mark::Bold),
+            (fmt.italic, Mark::Italic),
+            (fmt.strike, Mark::Strike),
+        ]
+        .into_iter()
+        .filter_map(|(on, mark)| on.then_some(mark))
+        .collect();
         self.transition(&marks);
         if fmt.code {
             self.out.push_str(&code_span(body, self.mode));
@@ -1266,7 +1340,7 @@ impl InlineWriter {
         if let Some(pos) = self.open.iter().position(|m| !marks.contains(m)) {
             let closing: Vec<Mark> = self.open.drain(pos..).collect();
             for mark in closing.iter().rev() {
-                self.out.push_str(mark.token());
+                self.out.push_str(mark.closer());
             }
         }
         if self.brk {
@@ -1282,7 +1356,7 @@ impl InlineWriter {
         }
         for mark in marks {
             if !self.open.contains(mark) {
-                self.out.push_str(mark.token());
+                self.out.push_str(mark.opener());
                 self.open.push(*mark);
             }
         }
@@ -2225,6 +2299,21 @@ mod tests {
 
         let back = round_trip("A[^a] B[^b].\n\n[^a]: > [^b]: inner\n", "notequote");
         assert!(back.starts_with("A[^1] B[^2].") && back.contains("[^2]: inner"), "{back}");
+    }
+
+    #[test]
+    fn raised_and_lowered_text_survives() {
+        let md = "10<sup>6</sup> H<sub>2</sub>O **x<sup>2</sup>** 10<sup>**6**</sup>\n\n| a<sup>2</sup> |\n| --- |\n| b<sub>*i*</sub> |\n";
+        assert_eq!(round_trip(md, "script"), md);
+        let parsed = ["super 58%", "sub", "33% 58%", "-20% 58%", "0% 100%", ""].map(Script::parse);
+        use Script::*;
+        assert_eq!(parsed, [Sup, Sub, Sup, Sub, None, None]);
+    }
+
+    #[test]
+    fn a_second_reference_to_a_note_survives() {
+        let md = "a[^1] 5[^1] b[^2] c[^1]\n\n[^1]: N\n\n[^2]: M\n";
+        assert_eq!(round_trip(md, "noteref"), md);
     }
 
     #[test]

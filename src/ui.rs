@@ -7348,7 +7348,6 @@ impl App {
         let state = self.clone();
         glib::idle_add_local_once(move || {
             state.update_gutter();
-            crate::blocks::layout_block_tags(&state.preview);
             if images_changed && state.preview_visible() {
                 state.schedule_preview();
             } else {

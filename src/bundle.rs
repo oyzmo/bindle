@@ -720,8 +720,15 @@ pub fn rewrite_asset_dests(markdown: &str, renames: &[(String, String)]) -> Stri
     let mut spans: Vec<(usize, usize, String)> = Vec::new();
     // Code blocks, so the definition scan below can leave their text alone.
     let mut code: Vec<std::ops::Range<usize>> = Vec::new();
+    // Where footnotes start: `[^1]: text` looks like a definition, but what
+    // follows the label is prose.
+    let mut notes: Vec<usize> = Vec::new();
     for (event, range) in Parser::new_ext(markdown, options).into_offset_iter() {
         let dest = match event {
+            Event::Start(Tag::FootnoteDefinition(_)) => {
+                notes.push(range.start);
+                continue;
+            }
             Event::Start(Tag::CodeBlock(_)) => {
                 code.push(range);
                 continue;
@@ -760,7 +767,8 @@ pub fn rewrite_asset_dests(markdown: &str, renames: &[(String, String)]) -> Stri
         let indent = content.len() - trimmed.len();
         // Four spaces is an indented code block; a fenced one is in `code`.
         let in_code = indent >= 4 || code.iter().any(|r| r.contains(&pos));
-        if !in_code && trimmed.starts_with('[') {
+        let is_note = notes.iter().any(|at| (pos..=pos + indent).contains(at));
+        if !in_code && !is_note && trimmed.starts_with('[') {
             if let Some(colon) = trimmed.find("]:") {
                 let after = &trimmed[colon + 2..];
                 let lead = after.len() - after.trim_start().len();
@@ -795,6 +803,16 @@ pub fn rewrite_asset_dests(markdown: &str, renames: &[(String, String)]) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn footnote_text_is_not_a_link_definition() {
+        let renames = [("report.pdf".to_string(), "report.pdf".to_string())];
+        let md = "[the report](report.pdf)[^1] [r]\n\n[^1]: report.pdf page 4\n\n  [^2]: report.pdf too\n\n[r]: report.pdf\n";
+        assert_eq!(
+            rewrite_asset_dests(md, &renames),
+            "[the report](assets/report.pdf)[^1] [r]\n\n[^1]: report.pdf page 4\n\n  [^2]: report.pdf too\n\n[r]: assets/report.pdf\n"
+        );
+    }
 
     #[test]
     fn a_pack_always_ends_in_textpack() {

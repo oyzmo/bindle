@@ -46,7 +46,7 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.47.3" date="2027-01-01">
+    <release version="1.47.4" date="2027-01-01">
       <description>
         <ul>
           <li>Lists are easier to read in the preview: numbers and bullets stand out, wrapped lines line up under the item's text, and items have a little space between them</li>
@@ -59,6 +59,10 @@
           <li>Footnotes whose labels differ only by ı and i are kept apart</li>
           <li>Footnotes written inside another footnote, or defined twice, keep all their text in ODT export</li>
           <li>A collapsed section stays collapsed when a footnote is added above it</li>
+          <li>Saving as TextPack no longer changes footnote text that starts with a file name</li>
+          <li>Superscript, subscript and repeated footnote references survive opening an exported ODT</li>
+          <li>PDF and print: text after a footnote inside another footnote keeps its small size</li>
+          <li>Preview: list and quote indents follow a font size change right away</li>
         </ul>
       </description>
     </release>
