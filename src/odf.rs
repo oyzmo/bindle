@@ -2192,6 +2192,9 @@ mod tests {
     #[test]
     fn footnote_labels_match_whatever_their_case() {
         assert_eq!(round_trip("Text[^Note].\n\n[^note]: Body.\n", "notecase"), "Text[^1].\n\n[^1]: Body.\n");
+        // Two notes to the parser, so neither may swallow the other.
+        let back = round_trip("A[^ı] B[^i].\n\n[^ı]: First.\n\n[^i]: Second.\n", "notedotless");
+        assert!(back.contains("A[^1] B[^2].") && back.contains("[^1]: First.") && back.contains("[^2]: Second."), "{back}");
     }
 
     /// LibreOffice numbers the real notes itself: a=1, c=2. The note only

@@ -1,6 +1,6 @@
 [package]
 name = "bindle"
-version = "1.47.1"
+version = "1.47.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "A simple Markdown editor for GNOME (GTK4 + Libadwaita)"
@@ -12,6 +12,8 @@ adw = { version = "0.9.2", package = "libadwaita", features = ["v1_5"] }
 # 4.13.4, so this does not raise the real runtime floor.
 gtk4 = { version = "0.11.4", features = ["v4_14"] }
 pulldown-cmark = { version = "0.13.4", default-features = false, features = ["html"] }
+# The case folding pulldown-cmark matches footnote labels by.
+unicase = "2.9"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.150"
 zip = { version = "2", default-features = false, features = ["deflate"] }

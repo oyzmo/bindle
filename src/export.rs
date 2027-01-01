@@ -53,10 +53,10 @@ impl Notes {
 }
 
 /// What a footnote label is matched by. pulldown-cmark pairs `[^Note]` with
-/// `[^note]:` but hands out each label as written. Lower- then uppercase
-/// approximates its case folding (ẞ, ß and ss are one).
+/// `[^note]:` but hands out each label as written, so this is the same case
+/// folding it uses: ẞ, ß and ss are one, but Turkish ı and i are not.
 pub(crate) fn note_key(label: &str) -> String {
-    label.to_lowercase().to_uppercase()
+    unicase::UniCase::new(label).to_folded_case()
 }
 
 /// `text` in raised or lowered digits and signs, for the preview's table
@@ -1289,6 +1289,14 @@ mod tests {
         assert!(html.contains("href=\"#Note\">1</a>") && html.contains("id=\"Note\"><sup class=\"footnote-definition-label\">1</sup>"), "{html}");
         // What the stylesheet's `sup + p` relies on.
         assert!(html.contains("2</sup><p>Other.") || html.contains("2</sup>\n<p>Other."), "{html}");
+    }
+
+    #[test]
+    fn footnote_labels_fold_as_the_parser_folds_them() {
+        assert_eq!(note_key("STRAẞE"), note_key("strasse"));
+        let blocks = markdown_blocks("A[^ı] B[^i].\n\n[^ı]: First.\n\n[^i]: Second.\n", &|_| None);
+        assert_eq!(blocks[0].text, "A<sup>1</sup> B<sup>2</sup>.");
+        assert_eq!(blocks[2].text, "<sup>2</sup> Second.");
     }
 
     #[test]
