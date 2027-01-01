@@ -673,8 +673,9 @@ impl Importer<'_> {
             b"draw:text-box" if !empty => self.containers.push(Container::TextBox),
             b"text:note" => self.note_id = attr(e, "text:id"),
             // Another reference to a note already read. One asking for the
-            // page or "above" keeps its text, as does one to a later note.
-            b"text:note-ref" if attr(e, "text:reference-format").is_none_or(|f| f == "text") => {
+            // page or "above" keeps its text, as does one to a later note or
+            // one that doesn't say what it shows (it may be a page number).
+            b"text:note-ref" if attr(e, "text:reference-format").as_deref() == Some("text") => {
                 let n = attr(e, "text:ref-name").and_then(|id| self.note_ids.get(&id).copied());
                 if let (Some(n), Some(p)) = (n, self.paras.last_mut()) {
                     p.runs.push(Inline::Raw(format!("[^{n}]")));
@@ -1272,6 +1273,9 @@ impl InlineWriter {
                         text.push_str(more);
                         i += 1;
                     }
+                    if self.script_blocks_closer(*fmt, &text, &runs[i + 1..]) {
+                        self.transition(&[]);
+                    }
                     self.text(*fmt, &text);
                 }
                 Inline::Link(href, kids) => {
@@ -1299,6 +1303,39 @@ impl InlineWriter {
             }
             i += 1;
         }
+    }
+
+    /// Whether a sub/superscript about to open inside emphasis would leave
+    /// that emphasis closing between its tag and a letter: the last stars of
+    /// `**x<sup>2</sup>**y` don't count as a closer. Closing the emphasis
+    /// first gives `**x**<sup>**2**</sup>y`, which works.
+    fn script_blocks_closer(&self, fmt: Fmt, text: &str, rest: &[Inline]) -> bool {
+        let script = |m: &Mark| matches!(m, Mark::Sub | Mark::Sup);
+        if fmt.script == Script::None || self.open.is_empty() || self.open.iter().any(script) {
+            return false;
+        }
+        // The script may span several runs; what matters is where it ends.
+        let mut last = text;
+        for run in rest {
+            let Inline::Text(next, s) = run else { return false };
+            if s.is_empty() {
+                continue;
+            }
+            if next.script == fmt.script {
+                last = s;
+                continue;
+            }
+            let glued = !last.ends_with(char::is_whitespace)
+                && s.starts_with(|c: char| !c.is_whitespace() && !c.is_ascii_punctuation());
+            let ends = self.open.iter().any(|m| match m {
+                Mark::Bold => !next.bold,
+                Mark::Italic => !next.italic,
+                Mark::Strike => !next.strike,
+                Mark::Sub | Mark::Sup => false,
+            });
+            return next.script == Script::None && glued && ends;
+        }
+        false
     }
 
     fn text(&mut self, fmt: Fmt, s: &str) {
@@ -2308,6 +2345,26 @@ mod tests {
         let parsed = ["super 58%", "sub", "33% 58%", "-20% 58%", "0% 100%", ""].map(Script::parse);
         use Script::*;
         assert_eq!(parsed, [Sup, Sub, Sup, Sub, None, None]);
+    }
+
+    /// `**x<sup>2</sup>**y` shows its stars: they can't close before a letter.
+    #[test]
+    fn emphasis_ending_in_a_script_closes_before_a_letter() {
+        let md = "**x**<sup>**2**</sup>y *a*<sub>*i*</sub>b ~~p~~<sup>~~q~~</sup>r **x**<sup>**2*a***</sup>y **x<sup>2</sup>** y **x<sup>2</sup>**, **x<sup>2</sup>y**\n";
+        assert_eq!(round_trip(md, "scriptglued"), md);
+    }
+
+    #[test]
+    fn only_a_note_reference_asking_for_its_number_becomes_one() {
+        let doc = |format: &str| {
+            let content = format!(
+                r#"<office:text><text:p>A<text:note text:id="ftn1" text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p>N</text:p></text:note-body></text:note> see <text:note-ref text:note-class="footnote" {format} text:ref-name="ftn1">12</text:note-ref>.</text:p></office:text>"#
+            );
+            to_markdown(&content, "").unwrap()
+        };
+        assert_eq!(doc(r#"text:reference-format="text""#), "A[^1] see [^1].\n\n[^1]: N\n");
+        assert_eq!(doc(r#"text:reference-format="page""#), "A[^1] see 12.\n\n[^1]: N\n");
+        assert_eq!(doc(""), "A[^1] see 12.\n\n[^1]: N\n");
     }
 
     #[test]

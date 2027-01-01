@@ -46,7 +46,7 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.47.4" date="2027-01-01">
+    <release version="1.47.5" date="2027-01-01">
       <description>
         <ul>
           <li>Lists are easier to read in the preview: numbers and bullets stand out, wrapped lines line up under the item's text, and items have a little space between them</li>
@@ -63,6 +63,7 @@
           <li>Superscript, subscript and repeated footnote references survive opening an exported ODT</li>
           <li>PDF and print: text after a footnote inside another footnote keeps its small size</li>
           <li>Preview: list and quote indents follow a font size change right away</li>
+          <li>Opening an ODT: bold or italic text ending in a superscript or subscript keeps its formatting, and page references to footnotes keep their page number</li>
         </ul>
       </description>
     </release>
