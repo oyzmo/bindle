@@ -1288,6 +1288,11 @@ impl InlineWriter {
                     if raw.starts_with(char::is_whitespace) && !self.pending.ends_with(char::is_whitespace) {
                         self.pending.push(' ');
                     }
+                    // `[^1][docs](u)` would read as a reference link and lose
+                    // the note; only a space between them keeps both.
+                    if self.pending.is_empty() && !self.brk && ends_in_note_ref(&self.out).is_some() {
+                        self.pending.push(' ');
+                    }
                     self.atom(&format!("[{label}]({})", dest(href)));
                     if raw.ends_with(char::is_whitespace) {
                         self.pending.push(' ');
@@ -1359,6 +1364,15 @@ impl InlineWriter {
         .filter_map(|(on, mark)| on.then_some(mark))
         .collect();
         self.transition(&marks);
+        // Right after a note reference, `(` would make it a link and, where
+        // the line starts with the reference, `:` a note's definition.
+        if !fmt.code {
+            if let Some(line_start) = ends_in_note_ref(&self.out) {
+                if body.starts_with('(') || (line_start && body.starts_with(':')) {
+                    self.out.push('\\');
+                }
+            }
+        }
         if fmt.code {
             self.out.push_str(&code_span(body, self.mode));
         } else {
@@ -1398,6 +1412,19 @@ impl InlineWriter {
             }
         }
     }
+}
+
+/// Whether `md` ends in a footnote reference, `[^1]` — and if so, whether
+/// that is all there is on its line. Brackets of the document's own text are
+/// escaped, so nothing else looks like one.
+fn ends_in_note_ref(md: &str) -> Option<bool> {
+    let label = md.strip_suffix(']')?;
+    let before = label.trim_end_matches(|c: char| c.is_ascii_digit());
+    if before.len() == label.len() {
+        return None;
+    }
+    let line = before.strip_suffix("[^")?.rsplit('\n').next().unwrap_or("");
+    Some(line.trim().is_empty())
 }
 
 fn escape(s: &str, mode: Mode) -> String {
@@ -2365,6 +2392,49 @@ mod tests {
         assert_eq!(doc(r#"text:reference-format="text""#), "A[^1] see [^1].\n\n[^1]: N\n");
         assert_eq!(doc(r#"text:reference-format="page""#), "A[^1] see 12.\n\n[^1]: N\n");
         assert_eq!(doc(""), "A[^1] see 12.\n\n[^1]: N\n");
+    }
+
+    /// The character after a reference must not turn it into a link or a
+    /// definition, whichever reference it is and wherever it stands.
+    #[test]
+    fn text_right_after_a_note_reference_leaves_it_one() {
+        let note = r#"<text:note text:id="f1" text:note-class="footnote"><text:note-citation>1</text:note-citation><text:note-body><text:p>N</text:p></text:note-body></text:note>"#;
+        let again = r#"<text:note-ref text:note-class="footnote" text:reference-format="text" text:ref-name="f1">1</text:note-ref>"#;
+        let bold = r#"<style:style style:name="B" style:family="text"><style:text-properties fo:font-weight="bold"/></style:style>"#;
+        let wraps = [
+            ("<text:p>", "</text:p>"),
+            ("<text:h>", "</text:h>"),
+            ("<text:p>a<text:line-break/>", "</text:p>"),
+            (r#"<text:p text:style-name="Quotations">"#, "</text:p>"),
+            ("<text:list><text:list-item><text:p>", "</text:p></text:list-item></text:list>"),
+            ("<table:table><table:table-row><table:table-cell><text:p>", "</text:p></table:table-cell></table:table-row></table:table>"),
+            (r#"<text:p>m<text:note text:id="f2"><text:note-body><text:p>"#, "</text:p></text:note-body></text:note></text:p>"),
+        ];
+        let afters = [
+            "(x)", ": b", ":", "(", "[x]", "[x]: y", "!", "\\(x)", "<text:span>(x)</text:span>", "<text:span>: b</text:span>",
+            r#"<text:span text:style-name="B">(x)</text:span>"#, r#"<text:span text:style-name="B">: b</text:span>"#,
+            r#"<text:a xlink:href="u">docs</text:a>"#, again, "<text:tab/>(x)",
+        ];
+        for (open, close) in wraps {
+            for after in afters {
+                let content = format!(
+                    "<office:document-content>{bold}<office:text><text:p>A{note}</text:p>{open}{again}{after}{close}<text:p>{note}{after}</text:p></office:text></office:document-content>"
+                );
+                let md = to_markdown(&content, "").unwrap();
+                let events: Vec<Event> = Parser::new_ext(&md, crate::export::parser_options()).collect();
+                let refs = events.iter().filter(|e| matches!(e, Event::FootnoteReference(_))).count();
+                let defs = events.iter().filter(|e| matches!(e, Event::Start(Tag::FootnoteDefinition(_)))).count();
+                let links = events.iter().filter(|e| matches!(e, Event::Start(Tag::Link { .. }))).count();
+                let extra = open.contains("text:note ") as usize;
+                let again_too = 2 * (after == again) as usize;
+                assert_eq!(refs, 3 + extra + again_too, "{content}\n{md}");
+                assert_eq!(defs, 2 + extra, "{md}");
+                assert_eq!(links, 2 * after.contains("text:a") as usize, "{md}");
+            }
+        }
+        // Nothing is escaped where nothing could go wrong.
+        let md = "See[^1]: this [^1] (that)\n\n[^1]: N\n";
+        assert_eq!(round_trip(md, "noteplain"), md);
     }
 
     #[test]

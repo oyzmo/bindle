@@ -60,13 +60,10 @@ pub(crate) fn note_key(label: &str) -> String {
 }
 
 /// `text` in raised or lowered digits and signs, for the preview's table
-/// cells, which hold plain characters only. Text with anything else in it is
-/// returned as it is.
-pub(crate) fn script_digits(text: &str, raised: bool) -> String {
+/// cells, which hold plain characters only. None when anything else is in it.
+pub(crate) fn script_digits(text: &str, raised: bool) -> Option<String> {
     let set = if raised { "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁻" } else { "₀₁₂₃₄₅₆₇₈₉₊₋₋" };
-    let small: Option<String> =
-        text.chars().map(|c| "0123456789+-−".chars().position(|p| p == c).and_then(|i| set.chars().nth(i))).collect();
-    small.unwrap_or_else(|| text.to_string())
+    text.chars().map(|c| "0123456789+-−".chars().position(|p| p == c).and_then(|i| set.chars().nth(i))).collect()
 }
 
 /// An inline HTML tag that is rendered rather than shown as source.
@@ -1285,9 +1282,9 @@ mod tests {
         for cell in table.rows.iter().flatten() {
             assert!(pango::parse_markup(cell, '\0').is_ok(), "{cell}");
         }
-        assert_eq!(script_digits("-6", true), "⁻⁶");
-        assert_eq!(script_digits("+2", false), "₊₂");
-        assert_eq!(script_digits("n1", true), "n1");
+        assert_eq!(script_digits("-6", true).as_deref(), Some("⁻⁶"));
+        assert_eq!(script_digits("+2", false).as_deref(), Some("₊₂"));
+        assert_eq!(script_digits("n1", true), None);
     }
 
     #[test]

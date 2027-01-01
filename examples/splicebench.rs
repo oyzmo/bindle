@@ -65,4 +65,27 @@ fn main() {
         "splice (no change): {:.2} ms/call",
         start.elapsed().as_secs_f64() * 1000.0 / rounds as f64
     );
+
+    // Large code blocks: a coloured language against plain text.
+    // The 60 KB one is just under `preview::CODE_COLOR_MAX`: the worst case.
+    for (lang, kb) in [("json", 60), ("json", 464), ("text", 464)] {
+        let line = "{\"name\": \"value\", \"count\": 12, \"ok\": true}\n";
+        let md = |word: &str| format!("{word}\n\n```{lang}\n{}```\n", line.repeat(kb * 1024 / line.len()));
+        let (one, two) = (md("one"), md("two"));
+        let live = gtk4::TextBuffer::new(None);
+        preview::setup_tags(&live);
+        preview::render(&live, &one, None, false, None, None);
+        let scratch = gtk4::TextBuffer::new(Some(&live.tag_table()));
+        let (mut render, mut splice) = (0.0, 0.0);
+        for i in 0..rounds {
+            let start = Instant::now();
+            preview::render(&scratch, if i % 2 == 0 { &two } else { &one }, None, false, None, None);
+            render += start.elapsed().as_secs_f64();
+            let start = Instant::now();
+            preview::splice(&live, &scratch);
+            splice += start.elapsed().as_secs_f64();
+        }
+        let ms = |t: f64| t * 1000.0 / rounds as f64;
+        println!("{kb} KB {lang} block: render {:.1} ms, splice {:.1} ms", ms(render), ms(splice));
+    }
 }

@@ -643,3 +643,61 @@ fn section_keys_ignore_footnote_numbers() {
     assert_eq!(key("Intro"), "2:0:Results[^r] now");
     assert_eq!(key("Intro[^n]"), key("Intro"));
 }
+
+/// Table cells are plain characters, so a script that has none of its own is
+/// marked: unmarked, 10 to the power 1.5 would read 101.5.
+#[test]
+fn scripts_in_table_cells_never_read_as_another_value() {
+    if gtk4::init().is_err() {
+        return;
+    }
+    let cases = [
+        ("10<sup>-6</sup>", "10⁻⁶"),
+        ("10<sup>1.5</sup>", "10^(1.5)"),
+        ("2<sup>1/2</sup> m", "2^(1/2) m"),
+        ("10<sup>*n*</sup>", "10^(n)"),
+        ("10<sup>1*n*</sup>", "10^(1n)"),
+        ("10<sup>1**2**</sup>", "10¹²"),
+        ("a<sub>10</sub> b<sub>1,2</sub>", "a₁₀ b_(1,2)"),
+        ("2<sup>3<sup>2</sup></sup>", "2^(3²)"),
+        ("x<sup>a<sub>1</sub></sup>", "x^(a₁)"),
+        ("x<sup> n </sup>y", "x ^(n) y"),
+        ("x<sup></sup>y", "xy"),
+        ("1<sup>st</sup>", "1st"),
+        ("<sup>open", "<sup>open"),
+        ("10<sup>2</sup>[^1]", "10² ¹"),
+        ("a[^1][^2]", "a¹ ²"),
+        ("a[^1]", "a¹"),
+        ("x<kbd>A</kbd>", "xA"),
+    ];
+    for (cell, shown) in cases {
+        let md = format!("| H |\n| - |\n| {cell} |\n\n[^1]: N.\n[^2]: M.\n");
+        let (_, text) = rendered_text(&md);
+        assert!(text.contains(&format!("─\n{shown}\n")), "{cell}: {text:?}");
+    }
+    // The formatting stays on its own characters, before and after.
+    let (buffer, text) = rendered_text("| H |\n| - |\n| a<sup>x**bold**y</sup>~~gone~~ |\n");
+    assert!(text.contains("a^(xboldy)gone"), "{text:?}");
+    for (part, tag, on) in [
+        ("^(x", "bold", false), ("bold", "bold", true), ("y)", "bold", false),
+        ("y)", "strike", false), (")gone", "strike", false), ("gone", "strike", true),
+    ] {
+        assert_eq!(has_tag(&buffer, &text, part, tag), on, "{part} {tag}");
+    }
+}
+
+/// The preview renders anew after every pause in typing, so code past the
+/// limit is left plain — over the whole document, not per block.
+#[test]
+fn only_so_much_code_is_coloured() {
+    if gtk4::init().is_err() {
+        return;
+    }
+    let max = preview::CODE_COLOR_MAX as usize;
+    let block = |word: &str, len: usize| format!("```json\n{{\"{word}\": 1}}\n{}\n```\n\n", "[1]\n".repeat(len / 4));
+    let md = block("first", max / 2) + &block("second", max) + &block("third", 40) + &block("fourth", max / 2);
+    let (buffer, text) = rendered_text(&md);
+    for (word, on) in [("first", true), ("second", false), ("third", true), ("fourth", false)] {
+        assert_eq!(has_tag(&buffer, &text, word, "hl-key"), on, "{word}");
+    }
+}

@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-use pulldown_cmark::{Event, Parser, Tag};
+use pulldown_cmark::{Event, LinkType, Parser, Tag};
 use zip::write::SimpleFileOptions;
 use zip::{ZipArchive, ZipWriter};
 
@@ -605,19 +605,6 @@ pub fn decode_dest(dest: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| dest.to_string())
 }
 
-/// `s` with markdown's backslash escapes (before ASCII punctuation) removed.
-fn unescape_backslashes(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' && chars.peek().is_some_and(char::is_ascii_punctuation) {
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
-
 /// Byte length of the link destination `s` starts with, as markdown reads
 /// it: `<…>` through the closing bracket, or a bare run ending at whitespace
 /// or an unbalanced `)`, backslash escapes included. Only ASCII bytes end
@@ -657,11 +644,26 @@ fn dest_len(s: &str) -> Option<usize> {
     (i > 0).then_some(i)
 }
 
+/// Bytes of whitespace `s` starts with, line breaks included, along with the
+/// `>` markers a quote's next line begins with.
+fn skip_space(s: &str) -> usize {
+    let mut line_start = false;
+    for (i, c) in s.char_indices() {
+        match c {
+            '\n' | '\r' => line_start = true,
+            '>' if line_start => {}
+            c if c.is_ascii_whitespace() => {}
+            _ => return i,
+        }
+    }
+    s.len()
+}
+
 /// Whether `s`, the text after a destination, closes the link: optional
 /// whitespace, an optional `"…"`/`'…'`/`(…)` title, whitespace, then `)` as
 /// the last character.
 fn closes_link(s: &str) -> bool {
-    let rest = s.trim_start();
+    let rest = &s[skip_space(s)..];
     let b = rest.as_bytes();
     let rest = match b.first() {
         Some(&open @ (b'"' | b'\'' | b'(')) => {
@@ -675,7 +677,8 @@ fn closes_link(s: &str) -> bool {
                     _ => i += 1,
                 }
             }
-            rest[i + 1..].trim_start()
+            let after = &rest[i + 1..];
+            &after[skip_space(after)..]
         }
         _ => rest,
     };
@@ -691,7 +694,7 @@ fn inline_dest_range(src: &str) -> Option<(usize, usize)> {
     while let Some(p) = src[from..].find("](") {
         let open = from + p + 2;
         let tail = &src[open..];
-        let start = open + tail.len() - tail.trim_start().len();
+        let start = open + skip_space(tail);
         if let Some(len) = dest_len(&src[start..]) {
             if closes_link(&src[start + len..]) {
                 return Some((start, start + len));
@@ -702,97 +705,96 @@ fn inline_dest_range(src: &str) -> Option<(usize, usize)> {
     None
 }
 
-fn wrap_target(target: &str) -> String {
-    if target.contains(' ') { format!("<{target}>") } else { target.to_string() }
+/// Byte range of the destination inside `src`, the whole source of one
+/// reference definition (`[label]: dest "title"`).
+fn definition_dest_range(src: &str) -> Option<(usize, usize)> {
+    let b = src.as_bytes();
+    let mut i = 1;
+    // A label holds no bracket that isn't escaped.
+    while *b.get(i)? != b']' {
+        i += if b[i] == b'\\' { 2 } else { 1 };
+    }
+    if b.get(i + 1) != Some(&b':') {
+        return None;
+    }
+    let start = i + 2 + skip_space(&src[i + 2..]);
+    Some((start, start + dest_len(&src[start..])?))
+}
+
+/// The markdown destination that reads back as `assets/<name>`, whatever
+/// characters the file name has.
+fn asset_dest(name: &str) -> String {
+    let mut out = String::from("assets/");
+    let mut wrap = false;
+    for (i, c) in name.char_indices() {
+        let rest = &name[i + c.len_utf8()..];
+        match c {
+            // Would be taken for a percent escape.
+            '%' if rest.len() >= 2 && rest.bytes().take(2).all(|b| b.is_ascii_hexdigit()) => {
+                out.push_str("%25");
+                continue;
+            }
+            c if c.is_ascii_control() => {
+                out.push_str(&format!("%{:02X}", c as u32));
+                continue;
+            }
+            ' ' | '(' | ')' => wrap = true,
+            // The pipe would end a table cell, `&…;` may be an entity.
+            '\\' | '<' | '>' | '|' => out.push('\\'),
+            '&' if rest.contains(';') => out.push('\\'),
+            _ => {}
+        }
+        out.push(c);
+    }
+    if wrap { format!("<{out}>") } else { out }
 }
 
 /// Point image and link references at `assets/<name>`: `renames` maps an
 /// original destination to the asset's file name inside the pack. Only the
 /// destination spans the parser identifies are rewritten — inline references
-/// (titled or not) plus `[label]: dest` definition lines — so lookalike text
-/// in code blocks is never touched.
+/// (titled or not) plus the `[label]: dest` definitions it resolved — so
+/// lookalike text in code blocks or footnotes is never touched.
 pub fn rewrite_asset_dests(markdown: &str, renames: &[(String, String)]) -> String {
     if renames.is_empty() {
         return markdown.to_string();
     }
-    let options = crate::export::parser_options();
-    // Byte spans of destinations as written, with their replacements.
+    let renamed = |dest: &str| {
+        let decoded = decode_dest(dest);
+        let find = |wanted: &str| renames.iter().find(|(old, _)| old == wanted);
+        find(dest).or_else(|| find(&decoded)).map(|(_, name)| asset_dest(name))
+    };
+    // Byte spans of destinations as written, with their replacements. They
+    // are located by parsing, not by searching for the destination: the
+    // parser hands it over unescaped (`a\_b.png` arrives as `a_b.png`),
+    // which the source need not contain as written.
     let mut spans: Vec<(usize, usize, String)> = Vec::new();
-    // Code blocks, so the definition scan below can leave their text alone.
-    let mut code: Vec<std::ops::Range<usize>> = Vec::new();
-    // Where footnotes start: `[^1]: text` looks like a definition, but what
-    // follows the label is prose.
-    let mut notes: Vec<usize> = Vec::new();
-    for (event, range) in Parser::new_ext(markdown, options).into_offset_iter() {
-        let dest = match event {
-            Event::Start(Tag::FootnoteDefinition(_)) => {
-                notes.push(range.start);
-                continue;
-            }
-            Event::Start(Tag::CodeBlock(_)) => {
-                code.push(range);
-                continue;
-            }
-            Event::Start(Tag::Image { dest_url, .. }) => dest_url.to_string(),
-            Event::Start(Tag::Link { dest_url, .. }) => dest_url.to_string(),
-            _ => continue,
-        };
-        let Some((_, name)) = renames.iter().find(|(old, _)| *old == dest) else {
-            continue;
-        };
-        let Some(src) = markdown.get(range.clone()) else {
-            continue;
-        };
+    let mut add = |range: std::ops::Range<usize>, dest: &str, locate: fn(&str) -> Option<(usize, usize)>| {
+        let Some(new) = renamed(dest) else { return };
+        if let Some((start, end)) = markdown.get(range.clone()).and_then(locate) {
+            spans.push((range.start + start, range.start + end, new));
+        }
+    };
+    let events = Parser::new_ext(markdown, crate::export::parser_options()).into_offset_iter();
+    // The parser knows where definitions are, in quotes, lists and footnotes
+    // alike; a scan for lines that look like one has to guess.
+    for (_, def) in events.reference_definitions().iter() {
+        add(def.span.clone(), &def.dest, definition_dest_range);
+    }
+    for (event, range) in events {
         // Only the inline form `[text](dest)` holds its destination here.
         // A reference link (`[text][label]`, `[label]`, `[label][]`) is
-        // rewritten at its definition line below; its label must stay as
-        // written, or it would stop matching that definition — and in the
-        // shortcut form the label is the only place the name appears.
-        if !src.ends_with(')') {
-            continue;
+        // rewritten at its definition; its label must stay as written, or it
+        // would stop matching that definition — and in the shortcut form the
+        // label is the only place the name appears.
+        if let Event::Start(
+            Tag::Image { link_type: LinkType::Inline, dest_url, .. }
+            | Tag::Link { link_type: LinkType::Inline, dest_url, .. },
+        ) = event
+        {
+            add(range, &dest_url, inline_dest_range);
         }
-        // Located by parsing, not by searching for `dest`: the parser hands
-        // over the destination unescaped (`a\_b.png` arrives as `a_b.png`),
-        // which the source need not contain as written.
-        let Some((start, end)) = inline_dest_range(src) else {
-            continue;
-        };
-        spans.push((range.start + start, range.start + end, wrap_target(&format!("assets/{name}"))));
     }
-    // Reference definitions ("[label]: dest") have no parser event; scan lines.
-    let mut pos = 0;
-    for line in markdown.split_inclusive('\n') {
-        let content = line.trim_end_matches(['\n', '\r']);
-        let trimmed = content.trim_start();
-        let indent = content.len() - trimmed.len();
-        // Four spaces is an indented code block; a fenced one is in `code`.
-        let in_code = indent >= 4 || code.iter().any(|r| r.contains(&pos));
-        let is_note = notes.iter().any(|at| (pos..=pos + indent).contains(at));
-        if !in_code && !is_note && trimmed.starts_with('[') {
-            if let Some(colon) = trimmed.find("]:") {
-                let after = &trimmed[colon + 2..];
-                let lead = after.len() - after.trim_start().len();
-                let rest = after.trim_start();
-                // `<my file.pdf>` is one destination, spaces and all.
-                let token_len = dest_len(rest).unwrap_or(0);
-                let token = &rest[..token_len];
-                let plain =
-                    token.strip_prefix('<').and_then(|t| t.strip_suffix('>')).unwrap_or(token);
-                let decoded = decode_dest(plain);
-                let unescaped = unescape_backslashes(plain);
-                if let Some((_, name)) = renames
-                    .iter()
-                    .find(|(old, _)| !plain.is_empty() && (*old == plain || *old == decoded || *old == unescaped))
-                {
-                    let start = pos + indent + colon + 2 + lead;
-                    spans.push((start, start + token_len, wrap_target(&format!("assets/{name}"))));
-                }
-            }
-        }
-        pos += line.len();
-    }
-    spans.sort_by(|a, b| b.0.cmp(&a.0));
-    spans.dedup_by(|a, b| a.0 == b.0);
+    spans.sort_by_key(|span| std::cmp::Reverse(span.0));
     let mut out = markdown.to_string();
     for (start, end, rep) in spans {
         out.replace_range(start..end, &rep);
@@ -803,6 +805,41 @@ pub fn rewrite_asset_dests(markdown: &str, renames: &[(String, String)]) -> Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every file the pack collects must be one the rewritten text points
+    /// at, wherever its reference is written.
+    #[test]
+    fn every_collected_reference_is_rewritten() {
+        let cases = [
+            "A[^1].\n\n[^1]: See [r].\n\n    [r]: report.pdf\n",
+            "[^1]: [r]: report.pdf\n\n[r]\n",
+            "- a [r]\n\n    [r]: report.pdf\n",
+            "1. a\n   - b [r]\n\n     [r]: <report.pdf> 'T'\n",
+            "> [r]\n>\n> [r]: report.pdf\n",
+            "> [r]\n>\n> [r]:\n>   report.pdf\n>   \"T\"\n",
+            "[r]\n\n[r]:\nreport.pdf\n",
+            "[a\\]b]\n\n[a\\]b]: report.pdf\n",
+            "[a \\]: b]\n\n[a \\]: b]: report.pdf\n",
+            "> [t](\n> report.pdf\n> \"T\"\n> )\n",
+            "| a |\n| - |\n| [t](report.pdf) ![i](report.pdf 'x') |\n",
+            "[^1]\n\n[^1]: > - [t](report.pdf)\n",
+            "[t](report%2Epdf) [u](report&#46;pdf) [v]\n\n[v]: report&#46;pdf\n",
+            "[x]\n\n[x]: report.pdf\n[y]: report.pdf\n\n# [y]\r\n",
+        ];
+        for name in [
+            "report.pdf", "my report.pdf", "a(b.pdf", "a) b.pdf", "a<b>.pdf", "a\\_b.pdf", "50%25.pdf", "a|b.pdf", "a&amp;b.pdf",
+            "R&D.pdf", "møte \n.pdf",
+        ] {
+            for md in cases {
+                let found = local_asset_dests(md);
+                assert!(!found.is_empty(), "{md:?}");
+                let renames: Vec<_> = found.into_iter().map(|d| (d, name.to_string())).collect();
+                let out = rewrite_asset_dests(md, &renames);
+                let after: Vec<_> = local_asset_dests(&out).iter().map(|d| decode_dest(d)).collect();
+                assert_eq!(after, [format!("assets/{name}")], "{md:?} -> {out:?}");
+            }
+        }
+    }
 
     #[test]
     fn footnote_text_is_not_a_link_definition() {

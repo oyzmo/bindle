@@ -390,6 +390,9 @@ fn alert(kind: BlockQuoteKind) -> (&'static str, char) {
     }]
 }
 
+/// Characters of fenced code coloured in one render, over all blocks.
+pub const CODE_COLOR_MAX: i32 = 64 * 1024;
+
 /// What a code fence's language is highlighted as: the ones the editor
 /// knows; anything else stays plain.
 fn code_kind(lang: &str) -> Option<DocKind> {
@@ -550,9 +553,38 @@ struct TableCell {
     /// Inline formatting (bold, strike, code…) as (char offset, tags) runs,
     /// each lasting to the next; reapplied piece by piece in `emit_table`.
     runs: Vec<(usize, Vec<&'static str>)>,
+    /// Where each open `<sub>`/`<sup>` started (chars).
+    scripts: Vec<usize>,
 }
 
 impl TableCell {
+    /// Finish a `<sub>`/`<sup>`. Small raised text would break the columns:
+    /// digits have characters for it, anything else is marked — `10^(1.5)` —
+    /// since without its tags it would read as another value, 101.5.
+    fn close_script(&mut self, raised: bool) {
+        let Some(start) = self.scripts.pop() else { return };
+        let chars: Vec<char> = self.text.chars().collect();
+        let script: String = chars[start..].iter().collect();
+        let body = script.trim();
+        // 1st, 2nd and 3rd say the same either way.
+        if body.is_empty() || (raised && matches!(body, "st" | "nd" | "rd" | "th")) {
+            return;
+        }
+        let from = start + script.chars().take_while(|c| c.is_whitespace()).count();
+        let to = from + body.chars().count();
+        let small = script_digits(body, raised);
+        let marked = small.is_none();
+        let new = small.unwrap_or_else(|| format!("{}({body})", if raised { '^' } else { '_' }));
+        let text = |part: &[char]| part.iter().collect::<String>();
+        self.text = text(&chars[..from]) + &new + &text(&chars[to..]);
+        if marked {
+            for (at, _) in &mut self.runs {
+                *at += if *at > to { 3 } else if *at > from { 2 } else { 0 };
+            }
+            self.src = self.src.map(|(src, _)| (src, false));
+        }
+    }
+
     /// The tags runs overlapping `text[at..at + len]`, clipped to it, with
     /// offsets relative to `at`.
     fn runs_in(&self, at: usize, len: usize) -> Vec<(usize, usize, &[&'static str])> {
@@ -612,6 +644,8 @@ struct Renderer<'a> {
     path: Vec<String>,
     /// Inside a code block: its language and where its text starts.
     code: Option<(String, i32)>,
+    /// Characters of code that may still be coloured; see `CODE_COLOR_MAX`.
+    code_budget: i32,
     /// Per list still to come, in document order: its item count, and
     /// whether any item is a task.
     list_info: VecDeque<(u64, bool)>,
@@ -740,11 +774,16 @@ impl<'a> Renderer<'a> {
                 }
                 let own = &self.tags[table.tag_base.min(self.tags.len())..];
                 // Links stay inert in tables, so they don't get link styling.
-                // Small raised text would break the columns: digits have
-                // characters for it, anything else stays as it is.
-                let raised = own.iter().any(|t| matches!(*t, "sup" | "footnote"));
-                let small = raised || own.contains(&"sub");
-                let text = &if small { script_digits(text, raised) } else { text.to_string() };
+                // Sub- and superscripts are dealt with once they are whole
+                // (`close_script`). A note right after a raised digit is kept
+                // apart from it: 10² with note 1 is not 10²¹.
+                let note = own.contains(&"footnote").then(|| script_digits(text, true)).flatten();
+                let glued = note.is_some() && cell.text.ends_with(|c| "⁰¹²³⁴⁵⁶⁷⁸⁹".contains(c));
+                let text = &match note {
+                    Some(note) if glued => format!(" {note}"),
+                    Some(note) => note,
+                    None => text.to_string(),
+                };
                 let tags: Vec<&'static str> =
                     own.iter().copied().filter(|t| !matches!(*t, "link" | "sub" | "sup" | "footnote")).collect();
                 let at = cell.text.chars().count();
@@ -812,8 +851,15 @@ impl<'a> Renderer<'a> {
     }
 
     /// Colour a finished code block the way the editor colours such a file.
-    fn highlight_code(&self, lang: &str, start: i32) {
+    /// The whole preview is rendered anew after every pause in typing, so only
+    /// so much code is coloured; a block past the limit stays plain.
+    fn highlight_code(&mut self, lang: &str, start: i32) {
         let Some(kind) = code_kind(lang) else { return };
+        let len = self.buffer.end_iter().offset() - start;
+        if len > self.code_budget {
+            return;
+        }
+        self.code_budget -= len;
         let text = self.buffer.text(&self.buffer.iter_at_offset(start), &self.buffer.end_iter(), true);
         for span in crate::highlight::spans(&text, kind) {
             let (a, b) = (self.buffer.iter_at_offset(start + span.start), self.buffer.iter_at_offset(start + span.end));
@@ -899,10 +945,19 @@ impl<'a> Renderer<'a> {
         let marks = html_marks(events.iter().map(|(event, _)| event));
 
         for ((event, range), mark) in events.into_iter().zip(marks) {
+            let cell = self.table.as_mut().and_then(|t| t.rows.last_mut()).and_then(|r| r.last_mut());
             match mark {
-                Some(HtmlMark::Open(tag)) => self.tags.push(tag),
-                Some(HtmlMark::Close(_)) => {
+                Some(HtmlMark::Open(tag)) => {
+                    self.tags.push(tag);
+                    if let (Some(cell), "sub" | "sup") = (cell, tag) {
+                        cell.scripts.push(cell.text.chars().count());
+                    }
+                }
+                Some(HtmlMark::Close(tag)) => {
                     self.tags.pop();
+                    if let (Some(cell), "sub" | "sup") = (cell, tag) {
+                        cell.close_script(tag == "sup");
+                    }
                 }
                 None => {}
             }
@@ -1865,6 +1920,7 @@ pub fn render_fitted(
         refresh,
         allow_remote,
         saw_remote: false,
+        code_budget: CODE_COLOR_MAX,
         tags: Vec::new(),
         lists: Vec::new(),
         item_indents: Vec::new(),
