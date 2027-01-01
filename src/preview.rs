@@ -11,7 +11,7 @@ use pulldown_cmark::{Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLev
 
 use crate::blocks::{self, CHECKBOX_FONTS, LIST_STEP, MARKER_FEATURES, QUOTE};
 use crate::doc::DocKind;
-use crate::export::{alert_title, html_marks, script_digits, HtmlMark, Notes};
+use crate::export::{alert_title, html_marks, note_gaps, script_digits, HtmlMark, Notes, NOTE_GAP};
 
 /// Maximum thumbnail width in the preview pane.
 const IMAGE_MAX_WIDTH: i32 = 220;
@@ -819,7 +819,8 @@ impl<'a> Renderer<'a> {
         }
         let mut iter = self.buffer.end_iter();
         let at = iter.offset();
-        let dimmed = self.done.last() == Some(&true);
+        // Dimming would give a rule's see-through dashes a colour.
+        let dimmed = self.done.last() == Some(&true) && !self.tags.contains(&"rule");
         if dimmed {
             self.tags.push("dim");
         }
@@ -967,7 +968,9 @@ impl<'a> Renderer<'a> {
         self.list_info = lists.into();
         let marks = html_marks(events.iter().map(|(event, _)| event));
 
-        for ((event, range), mark) in events.into_iter().zip(marks) {
+        let gaps = note_gaps(events.iter().map(|(event, _)| event), &marks);
+
+        for (((event, range), mark), gap) in events.into_iter().zip(marks).zip(gaps) {
             let cell = self.table.as_mut().and_then(|t| t.rows.last_mut()).and_then(|r| r.last_mut());
             match mark {
                 Some(HtmlMark::Open(tag)) => {
@@ -986,6 +989,12 @@ impl<'a> Renderer<'a> {
             }
             if mark.is_some() {
                 continue;
+            }
+            // Table cells see to this themselves, in `insert`.
+            let gap = gap && self.table.is_none();
+            if gap && !matches!(event, Event::FootnoteReference(_)) {
+                self.map_src = anchor(&range, None, false);
+                self.insert(NOTE_GAP);
             }
             self.map_src = match &event {
                 Event::Text(text) | Event::Code(text) => anchor(&range, Some(text), false),
@@ -1008,6 +1017,9 @@ impl<'a> Renderer<'a> {
                     self.tags.push("rule");
                     self.insert("───");
                     self.tags.pop();
+                    // Text right after it in a tight list item has no
+                    // paragraph to start a line of its own.
+                    self.line_break();
                 }
                 Event::TaskListMarker(done) => {
                     let start = self.buffer.end_iter().offset();
@@ -1032,6 +1044,10 @@ impl<'a> Renderer<'a> {
                     let n = self.notes.number(&label);
                     self.tags.push("footnote");
                     let start = self.buffer.end_iter().offset();
+                    // Within the recorded range, so section keys don't see it.
+                    if gap {
+                        self.insert(NOTE_GAP);
+                    }
                     self.insert(&n.to_string());
                     self.tags.pop();
                     if self.open_heading.is_some() {

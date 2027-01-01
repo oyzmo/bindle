@@ -46,7 +46,7 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.47.8" date="2027-01-01">
+    <release version="1.47.9" date="2027-01-01">
       <description>
         <ul>
           <li>Lists are easier to read in the preview: numbers and bullets stand out, wrapped lines line up under the item's text, and items have a little space between them</li>
@@ -69,6 +69,10 @@
           <li>Opening an ODT: a footnote reference followed directly by a bracket, colon or link stays a footnote</li>
           <li>Typing stays smooth in documents with very large code blocks</li>
           <li>Preview tables: a footnote number is kept apart from a raised number, plus or minus beside it</li>
+          <li>Footnote numbers side by side no longer read as one number</li>
+          <li>Export as ODT: a stray &lt;sub&gt;, &lt;sup&gt; or &lt;kbd&gt; in a list can no longer make a file that won't open</li>
+          <li>Opening ODT: a link with a footnote in it stays a link</li>
+          <li>Preview: text after a line in a list no longer sits on the line</li>
         </ul>
       </description>
     </release>

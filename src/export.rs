@@ -84,7 +84,16 @@ pub(crate) fn html_marks<'e, 'a: 'e>(events: impl Iterator<Item = &'e Event<'a>>
     for (i, event) in events.enumerate() {
         marks.push(None);
         match event {
-            Event::Start(_) => open.push(None),
+            // A block or rule cuts the line of text it interrupts. In a tight
+            // list item no paragraph marks that cut, so a tag left open here
+            // would pair across it and its span close in another paragraph.
+            Event::Rule => while open.pop_if(|o| o.is_some()).is_some() {},
+            Event::Start(tag) => {
+                if !is_inline(&tag.to_end()) {
+                    while open.pop_if(|o| o.is_some()).is_some() {}
+                }
+                open.push(None);
+            }
             Event::End(_) => while let Some(Some(_)) = open.pop() {},
             Event::InlineHtml(html) => {
                 let html = html.to_ascii_lowercase();
@@ -104,6 +113,58 @@ pub(crate) fn html_marks<'e, 'a: 'e>(events: impl Iterator<Item = &'e Event<'a>>
         }
     }
     marks
+}
+
+/// Whether an element sits within a line of text rather than cutting it.
+fn is_inline(tag: &TagEnd) -> bool {
+    matches!(tag, TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough | TagEnd::Link | TagEnd::Image)
+}
+
+/// What goes between two raised numbers that would read as one. It doesn't
+/// break the line: the numbers belong to the word before them.
+pub(crate) const NOTE_GAP: &str = "\u{a0}";
+
+/// Per event, whether `NOTE_GAP` belongs before it: a footnote number right
+/// after another one or after a raised digit or sign, or the other way
+/// round. Notes 1 and 2 side by side are not note 12. `marks` is
+/// `html_marks` of the same events.
+pub(crate) fn note_gaps<'e, 'a: 'e>(
+    events: impl Iterator<Item = &'e Event<'a>>,
+    marks: &[Option<HtmlMark>],
+) -> Vec<bool> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Last {
+        Note,
+        Raised,
+        Other,
+    }
+    let mut last = Last::Other;
+    let mut sup = 0usize;
+    let mut gaps = Vec::with_capacity(marks.len());
+    for (event, mark) in events.zip(marks) {
+        let mut gap = false;
+        match (mark, event) {
+            (Some(HtmlMark::Open("sup")), _) => sup += 1,
+            (Some(HtmlMark::Close("sup")), _) => sup = sup.saturating_sub(1),
+            (Some(_), _) => {}
+            (None, Event::FootnoteReference(_)) => {
+                gap = last != Last::Other;
+                last = Last::Note;
+            }
+            (None, Event::Text(text) | Event::Code(text)) => {
+                let raised = |c: Option<char>| {
+                    c.is_some_and(|c| "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻".contains(c) || (sup > 0 && "0123456789+-−".contains(c)))
+                };
+                gap = last == Last::Note && raised(text.chars().next());
+                last = if raised(text.chars().next_back()) { Last::Raised } else { Last::Other };
+            }
+            (None, Event::Start(tag)) if is_inline(&tag.to_end()) && !matches!(tag, Tag::Image { .. }) => {}
+            (None, Event::End(tag)) if is_inline(tag) && *tag != TagEnd::Image => {}
+            _ => last = Last::Other,
+        }
+        gaps.push(gap);
+    }
+    gaps
 }
 
 pub(crate) fn is_local(dest: &str) -> bool {
@@ -231,7 +292,12 @@ pub fn html_document(title: &str, text: &str, content: Content) -> String {
             // every spelling of one the first spelling met.
             let mut labels: HashMap<String, CowStr> = HashMap::new();
             let mut same = |label: CowStr<'_>| labels.entry(note_key(&label)).or_insert(label.into_static()).clone();
-            let events = Parser::new_ext(text, parser_options()).map(|event| match event {
+            let events: Vec<Event> = Parser::new_ext(text, parser_options()).collect();
+            let gaps = note_gaps(events.iter(), &html_marks(events.iter()));
+            let events = events.into_iter().zip(gaps).flat_map(|(event, gap)| {
+                gap.then_some(Event::Text(NOTE_GAP.into())).into_iter().chain([event])
+            });
+            let events = events.map(|event| match event {
                 Event::FootnoteReference(label) => Event::FootnoteReference(same(label)),
                 Event::Start(Tag::FootnoteDefinition(label)) => Event::Start(Tag::FootnoteDefinition(same(label))),
                 Event::Start(Tag::Image { link_type, dest_url, title, id })
@@ -495,7 +561,8 @@ impl Builder<'_> {
     fn run(&mut self, markdown: &str) {
         let events: Vec<Event> = Parser::new_ext(markdown, parser_options()).collect();
         let marks = html_marks(events.iter());
-        for (event, mark) in events.into_iter().zip(marks) {
+        let gaps = note_gaps(events.iter(), &marks);
+        for ((event, mark), gap) in events.into_iter().zip(marks).zip(gaps) {
             match mark {
                 Some(HtmlMark::Open("sub")) => self.script("<sub>", "</sub>", true),
                 Some(HtmlMark::Open("sup")) => self.script("<sup>", "</sup>", true),
@@ -507,6 +574,9 @@ impl Builder<'_> {
             }
             if mark.is_some() {
                 continue;
+            }
+            if gap {
+                self.push_text(NOTE_GAP);
             }
             match event {
                 Event::FootnoteReference(label) => {
@@ -1091,6 +1161,46 @@ mod tests {
     fn texts(markdown: &str) -> Vec<(String, f64)> {
         let resolve = |_: &str| None;
         markdown_blocks(markdown, &resolve).into_iter().map(|b| (b.text, b.indent)).collect()
+    }
+
+    /// Paired across the cut, the ODT export closed a paragraph with the
+    /// span still open and wrote a file nothing could read.
+    #[test]
+    fn html_tags_never_pair_across_a_block() {
+        let marked = |md: &str| {
+            let events: Vec<Event> = Parser::new_ext(md, parser_options()).collect();
+            html_marks(events.iter()).iter().flatten().count()
+        };
+        for block in ["# Head", "***", "```\n  x\n  ```", "- nested", "> quote", "<div>\n  </div>\n"] {
+            let md = format!("- H<sub>a\n  {block}\n  c</sub> d\n");
+            assert_eq!(marked(&md), 0, "{md}");
+        }
+        assert_eq!(marked("- H<sub>*a* [b](u)</sub>\n  # Head\n  c<sup>2</sup>\n"), 4);
+    }
+
+    #[test]
+    fn adjacent_raised_numbers_stay_apart() {
+        let defs = "\n\n[^1]: N\n\n[^2]: M\n";
+        let gaps = |md: &str| {
+            let md = format!("{md}{defs}");
+            let html = html_document("T", &md, Content::Markdown { resolve: &|_| None }).matches(NOTE_GAP).count();
+            let pdf: usize = markdown_blocks(&md, &|_| None)
+                .iter()
+                .flat_map(|b| std::iter::once(&b.text).chain(b.table.iter().flat_map(|t| t.rows.iter().flatten())))
+                .map(|t| t.matches(NOTE_GAP).count())
+                .sum();
+            assert_eq!(html, pdf, "{md}");
+            pdf
+        };
+        for md in [
+            "a[^1][^2]", "a[^1]**[^2]**", "x<sup>2</sup>[^1]", "x[^1]<sup>2</sup>", "x²[^1]", "x[^1]²",
+            "| a[^1][^2] |\n| --- |", "# a[^1][^2]",
+        ] {
+            assert_eq!(gaps(md), 1, "{md}");
+        }
+        for md in ["a[^1] [^2]", "a[^1], b[^2]", "a[^1]2", "a2[^1]", "x<sup>n</sup>[^1]", "a[^1]\n\n[^2] b", "- a[^1]\n- [^2]"] {
+            assert_eq!(gaps(md), 0, "{md}");
+        }
     }
 
     #[test]

@@ -316,6 +316,7 @@ impl Styles {
 
 // --- Body ---
 
+#[derive(Clone)]
 enum Inline {
     Text(Fmt, String),
     Link(String, Vec<Inline>),
@@ -1279,12 +1280,26 @@ impl InlineWriter {
                     self.text(*fmt, &text);
                 }
                 Inline::Link(href, kids) => {
+                    // `[docs[^1]](u)` is no link to the parser, so notes in
+                    // the label go after it.
+                    let is_note = |run: &Inline| {
+                        matches!(run, Inline::Raw(s) if s.starts_with("[^") && ends_in_note_ref(s).is_some())
+                    };
+                    let note_last = kids.last().is_some_and(is_note);
+                    let (notes, kids): (Vec<Inline>, Vec<Inline>) = kids.iter().cloned().partition(is_note);
                     let mode = if self.mode == Mode::Cell { Mode::Cell } else { Mode::Line };
-                    let inner = render_inline(kids, mode);
+                    let inner = render_inline(&kids, mode);
+                    if inner.is_empty() && !notes.is_empty() {
+                        // Nothing but the note was linked: no label to show.
+                        self.runs(&kids);
+                        self.runs(&notes);
+                        i += 1;
+                        continue;
+                    }
                     let label = if inner.is_empty() { escape(href, self.mode) } else { inner };
                     // The label is trimmed, so whitespace inside the link at
                     // either end moves outside it ("see<a> docs </a>now").
-                    let raw = raw_text(kids);
+                    let raw = raw_text(&kids);
                     if raw.starts_with(char::is_whitespace) && !self.pending.ends_with(char::is_whitespace) {
                         self.pending.push(' ');
                     }
@@ -1294,7 +1309,12 @@ impl InlineWriter {
                         self.pending.push(' ');
                     }
                     self.atom(&format!("[{label}]({})", dest(href)));
-                    if raw.ends_with(char::is_whitespace) {
+                    let space_after = raw.ends_with(char::is_whitespace);
+                    if space_after && note_last {
+                        self.pending.push(' ');
+                    }
+                    self.runs(&notes);
+                    if space_after && !note_last {
                         self.pending.push(' ');
                     }
                 }
@@ -2646,6 +2666,33 @@ see [the notes](notes.pdf)
 [^1]: The note.
 ";
         assert_eq!(md, expected);
+    }
+
+    /// A note inside the label would stop the link from being one.
+    #[test]
+    fn a_note_inside_a_link_moves_after_it() {
+        let note = r#"<text:note text:id="f1"><text:note-body><text:p>N</text:p></text:note-body></text:note>"#;
+        let again = r#"<text:note-ref text:reference-format="text" text:ref-name="f1">1</text:note-ref>"#;
+        let import = |link: &str| {
+            let content = format!(r#"<office:text><text:p>A{note} see <text:a xlink:href="u">{link}</text:a>.</text:p></office:text>"#);
+            let md = to_markdown(&content, "").unwrap();
+            md.strip_prefix("A[^1] see ").and_then(|s| s.split_once("\n")).expect("one line").0.to_string()
+        };
+        assert_eq!(import(&format!("docs{again}")), "[docs](u)[^1].");
+        assert_eq!(import(&format!("docs{}", note.replace("f1", "f2"))), "[docs](u)[^2].");
+        assert_eq!(import(&format!("the{again} docs")), "[the docs](u)[^1].");
+        assert_eq!(import(&format!("docs {again}")), "[docs](u) [^1].");
+        assert_eq!(import(again), "[^1].");
+        let md = "See [docs](u)[^1].\n\n[^1]: N\n";
+        assert_eq!(round_trip(md, "notelink"), md);
+    }
+
+    #[test]
+    fn a_tag_left_open_at_a_block_keeps_the_export_readable() {
+        for block in ["# Head", "***", "```\n  x\n  ```", "- nested"] {
+            let back = round_trip(&format!("- H<sub>a\n  {block}\n  c</sub> d\n"), "tagcut");
+            assert!(back.contains("H\\<sub>a") && back.contains("c\\</sub> d"), "{back}");
+        }
     }
 
     #[test]

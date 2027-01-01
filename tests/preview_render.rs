@@ -630,6 +630,29 @@ fn splice_keeps_block_tags_on_images_and_quotes() {
 /// A fold is remembered by the section's key, so a footnote added above must
 /// not change it.
 #[test]
+fn raised_numbers_and_rules_keep_to_themselves() {
+    if gtk4::init().is_err() {
+        return;
+    }
+    let defs = "\n\n[^1]: N\n\n[^2]: M\n";
+    for (md, shown) in [
+        ("a[^1][^2].", "a1\u{a0}2."),
+        ("x<sup>2</sup>[^1]", "x2\u{a0}1"),
+        ("x[^1]<sup>2</sup>", "x1\u{a0}2"),
+        ("a[^1] b[^2]", "a1 b2"),
+    ] {
+        let (_, text) = rendered_text(&format!("{md}{defs}"));
+        assert_eq!(text.lines().next(), Some(shown), "{md}");
+    }
+    // The rule is painted across the whole line, so nothing may share it.
+    let (buffer, text) = rendered_text("- [x] a\n  ***\n  b\n");
+    assert!(!has_tag(&buffer, &text, "───", "dim"), "the dashes show");
+    assert!(text.contains("───\nb"), "{text}");
+    let (_, text) = rendered_text("a\n\n***\n\nb\n");
+    assert!(text.contains("a\n\n───\n\nb"), "{text}");
+}
+
+#[test]
 fn section_keys_ignore_footnote_numbers() {
     if gtk4::init().is_err() {
         return;
