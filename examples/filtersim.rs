@@ -79,6 +79,42 @@ fn path_variant(path: &std::path::Path) -> glib::Variant {
     path.as_os_str().as_bytes().to_variant()
 }
 
+/// The filtered list's marked row and its file name.
+fn marked_row(app: &adw::Application) -> (u32, String) {
+    let view = all::<gtk4::ListView>(app).into_iter().find(|v| v.is_mapped()).unwrap();
+    let sel = view.model().and_downcast::<gtk4::SingleSelection>().unwrap().selected();
+    let names: Vec<String> = rows(app).into_iter().filter(|l| l.ends_with(".md")).collect();
+    (sel, names.get(sel as usize).cloned().unwrap_or_default())
+}
+
+/// Right-click the row showing `name`, which opens its context menu.
+fn right_click(app: &adw::Application, name: &str) {
+    let label = all::<gtk4::Label>(app).into_iter().find(|l| l.is_mapped() && l.text() == name).unwrap();
+    let row = label.parent().unwrap();
+    let click = row
+        .observe_controllers()
+        .iter::<glib::Object>()
+        .filter_map(|c| c.ok().and_downcast::<gtk4::GestureClick>())
+        .find(|g| g.button() == gtk4::gdk::BUTTON_SECONDARY)
+        .unwrap();
+    click.emit_by_name::<()>("pressed", &[&1i32, &1f64, &1f64]);
+}
+
+/// Target of the first folder in the open context menu's Move to Folder.
+fn first_folder(app: &adw::Application) -> glib::Variant {
+    for menu in all::<gtk4::PopoverMenu>(app).into_iter().filter_map(|p| p.menu_model()) {
+        for i in 0..menu.n_items() {
+            let folders = menu.item_link(i, "submenu").and_then(|sub| sub.item_link(0, "section"));
+            let Some(folders) = folders.filter(|f| f.n_items() > 0) else { continue };
+            let action = folders.item_attribute_value(0, "action", None);
+            if action.is_some_and(|a| a.str() == Some("win.files-move-to")) {
+                return folders.item_attribute_value(0, "target", None).unwrap();
+            }
+        }
+    }
+    panic!("no Move to Folder menu");
+}
+
 async fn sleep(ms: u64) {
     glib::timeout_future(Duration::from_millis(ms)).await;
 }
@@ -176,6 +212,40 @@ async fn run(app: &adw::Application) -> u32 {
     sleep(1200).await;
     let alive = old.iter().filter(|w| w.upgrade().is_some()).count();
     check("replaced tree rows are freed", !old.is_empty() && alive == 0, format!("{alive} of {} alive", old.len()));
+
+    // The mark follows a document into and out of a folder, and stays in
+    // place when its document leaves the list.
+    act(app, "win.files-filter");
+    entry.set_text(".md");
+    sleep(300).await;
+    let all_rows = rows(app);
+    let names: Vec<&String> = all_rows.iter().filter(|l| l.ends_with(".md")).collect();
+    let at = names.iter().position(|l| *l == "work.md").unwrap() as u32;
+    let view = all::<gtk4::ListView>(app).into_iter().find(|v| v.is_mapped()).unwrap();
+    view.scroll_to(at, gtk4::ListScrollFlags::SELECT, None);
+    drop(view);
+    right_click(app, "work.md");
+    let folder = first_folder(app);
+    WidgetExt::activate_action(&app.active_window().unwrap(), "win.files-move-to", Some(&folder)).unwrap();
+    sleep(300).await;
+    let got = marked_row(app);
+    let filed = rows(app).windows(2).any(|w| w[0] == "work.md" && w[1].starts_with('·'));
+    check("the mark follows a match into a folder", at > 0 && filed && got.1 == "work.md", format!("{got:?}, filed {filed}"));
+    right_click(app, "work.md");
+    act(app, "win.files-remove");
+    sleep(300).await;
+    let got = marked_row(app);
+    let loose = !rows(app).windows(2).any(|w| w[0] == "work.md" && w[1].starts_with('·'));
+    check("and out of it", loose && got.1 == "work.md", format!("{got:?}, loose {loose}"));
+    let at = got.0;
+    let target = path_variant(std::path::Path::new("/tmp/bindle-filtersim/docs/work.md"));
+    WidgetExt::activate_action(&app.active_window().unwrap(), "win.forget-recent", Some(&target)).unwrap();
+    sleep(300).await;
+    let got = marked_row(app);
+    let gone = !rows(app).contains(&"work.md".into());
+    check("removing the marked match marks a neighbour", at > 0 && gone && got.0 == at, format!("row {at} -> {got:?}"));
+    entry.emit_by_name::<()>("stop-search", &[]);
+    sleep(300).await;
 
     act(app, "win.show-files");
     sleep(300).await;

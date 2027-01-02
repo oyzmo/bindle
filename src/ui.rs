@@ -264,6 +264,8 @@ pub struct App {
     files_filtering: Cell<bool>,
     files_stack: gtk4::Stack,
     files_hits: gio::ListStore,
+    /// The document behind each row of `files_hits`, as of its last refresh.
+    files_hit_paths: RefCell<Vec<PathBuf>>,
     files_hits_sel: gtk4::SingleSelection,
     files_hits_view: gtk4::ListView,
     files_overlay: gtk4::Overlay,
@@ -1228,6 +1230,7 @@ impl App {
             files_filtering: Cell::new(false),
             files_stack,
             files_hits,
+            files_hit_paths: RefCell::default(),
             files_hits_sel,
             files_hits_view,
             files_overlay,
@@ -4979,34 +4982,47 @@ impl App {
     fn update_files_hits(&self, typed: bool) {
         let query = self.files_filter.text();
         let on = !query.trim().is_empty();
-        let items: Vec<glib::BoxedAnyObject> = if on {
+        let (items, paths): (Vec<glib::BoxedAnyObject>, Vec<PathBuf>) = if on {
             let tree = self.collections.borrow();
             let loose: Vec<PathBuf> =
                 self.files_order.borrow().iter().filter(|p| !tree.contains_path(p)).cloned().collect();
             tree.filter(&query, &loose, &self.recent_files.borrow())
                 .into_iter()
                 .map(|hit| {
-                    glib::BoxedAnyObject::new(match hit.id {
+                    let item = match hit.id {
                         Some(id) => FileItem::File(id),
-                        None => FileItem::Recent(hit.path),
-                    })
+                        None => FileItem::Recent(hit.path.clone()),
+                    };
+                    (glib::BoxedAnyObject::new(item), hit.path)
                 })
-                .collect()
+                .unzip()
         } else {
-            Vec::new()
+            Default::default()
         };
         let shown = if on { items.len() as u32 } else { self.files_tree.n_items() };
         let adj = self.files_hits_view.vadjustment();
         let scroll = adj.as_ref().map_or(0.0, |a| a.value());
-        // By item, not position: the refresh may have reordered the matches.
+        // The mark follows its document: the refresh may have reordered the
+        // matches, and filing one changes its `FileItem`. Locate changes the
+        // path but not the item. A document that is gone leaves the mark in
+        // its place, on a neighbour.
+        let old = self.files_hits_sel.selected();
         let marked = self.files_hits_sel.selected_item().and_then(|o| file_item(&o));
-        let pos = items.iter().position(|o| marked.is_some() && file_item(o.upcast_ref()) == marked);
+        let old_paths = self.files_hit_paths.replace(paths);
+        let pos = {
+            let paths = self.files_hit_paths.borrow();
+            let path = old_paths.get(old as usize);
+            path.and_then(|path| paths.iter().position(|p| p == path))
+                .or_else(|| items.iter().position(|o| marked.is_some() && file_item(o.upcast_ref()) == marked))
+                .or_else(|| marked.as_ref().map(|_| (old as usize).min(items.len().saturating_sub(1))))
+                .unwrap_or(0)
+        };
         self.files_hits.splice(0, self.files_hits.n_items(), &items);
         if !items.is_empty() {
             if typed {
                 self.files_hits_view.scroll_to(0, gtk4::ListScrollFlags::SELECT, None);
             } else {
-                self.files_hits_sel.set_selected(pos.unwrap_or(0) as u32);
+                self.files_hits_sel.set_selected(pos as u32);
                 glib::idle_add_local_once(move || {
                     if let Some(adj) = adj {
                         adj.set_value(scroll);
