@@ -73,6 +73,12 @@ fn act(app: &adw::Application, name: &str) {
     WidgetExt::activate_action(&app.active_window().unwrap(), name, None).unwrap();
 }
 
+/// As `ui::path_variant`, which is private.
+fn path_variant(path: &std::path::Path) -> glib::Variant {
+    use std::os::unix::ffi::OsStrExt;
+    path.as_os_str().as_bytes().to_variant()
+}
+
 async fn sleep(ms: u64) {
     glib::timeout_future(Duration::from_millis(ms)).await;
 }
@@ -110,6 +116,36 @@ async fn run(app: &adw::Application) -> u32 {
         texture.save_to_png(out).unwrap();
     }
 
+    entry.set_text("twin");
+    sleep(300).await;
+    let got = rows(app);
+    let twins = got.len() == 4 && got.contains(&"· Pair · a".into()) && got.contains(&"· Pair · b".into());
+    check("same-named files in one folder differ", twins, format!("{got:?}"));
+
+    // Mark the first match, then open the other, which moves it to the top.
+    let marked = got[1].clone();
+    let other = if marked.ends_with('a') { "b" } else { "a" };
+    let path = format!("/tmp/bindle-filtersim/docs/{other}/twin.md");
+    let target = path_variant(std::path::Path::new(&path));
+    WidgetExt::activate_action(&app.active_window().unwrap(), "win.open-recent", Some(&target)).unwrap();
+    sleep(1200).await;
+    let view = all::<gtk4::ListView>(app).into_iter().find(|v| v.is_mapped()).unwrap();
+    let sel = view.model().and_downcast::<gtk4::SingleSelection>().unwrap().selected() as usize;
+    let got = rows(app);
+    let moved = got.get(1).is_some_and(|l| *l != marked);
+    check("a refresh keeps the marked match", moved && got.get(sel * 2 + 1) == Some(&marked), format!("row {sel} of {got:?}"));
+
+    // Rows replaced by the next keystrokes must be freed.
+    let labels = all::<gtk4::Label>(app).into_iter().filter(|l| l.is_ancestor(&view));
+    let old: Vec<_> = labels.map(|l| l.downgrade()).collect();
+    drop(view);
+    for text in ["work", "plan"] {
+        entry.set_text(text);
+        sleep(300).await;
+    }
+    let alive = old.iter().filter(|w| w.upgrade().is_some()).count();
+    check("replaced rows are freed", !old.is_empty() && alive == 0, format!("{alive} of {} alive", old.len()));
+
     entry.set_text("zzz");
     sleep(300).await;
     let none = all::<gtk4::Label>(app).iter().any(|l| l.is_mapped() && l.text() == "No matching files");
@@ -129,6 +165,17 @@ async fn run(app: &adw::Application) -> u32 {
     check("folders stay closed", got == tree, format!("{got:?}"));
     let focus = gtk4::prelude::GtkWindowExt::focus(&app.active_window().unwrap());
     check("the document has the keyboard", focus.as_ref().is_some_and(|f| f.is::<gtk4::TextView>()), format!("{focus:?}"));
+
+    // Opening a document rebuilds the tree.
+    let view = all::<gtk4::ListView>(app).into_iter().find(|v| v.is_mapped()).unwrap();
+    let labels = all::<gtk4::Label>(app).into_iter().filter(|l| l.is_ancestor(&view));
+    let old: Vec<_> = labels.map(|l| l.downgrade()).collect();
+    drop(view);
+    let target = path_variant(std::path::Path::new("/tmp/bindle-filtersim/docs/notes.md"));
+    WidgetExt::activate_action(&app.active_window().unwrap(), "win.open-recent", Some(&target)).unwrap();
+    sleep(1200).await;
+    let alive = old.iter().filter(|w| w.upgrade().is_some()).count();
+    check("replaced tree rows are freed", !old.is_empty() && alive == 0, format!("{alive} of {} alive", old.len()));
 
     act(app, "win.show-files");
     sleep(300).await;

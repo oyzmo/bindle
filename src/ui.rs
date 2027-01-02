@@ -4510,7 +4510,7 @@ impl App {
     }
 
     /// Name (path in the tooltip), a dim folder suffix where two entries
-    /// share a name, and the pin. `place` is the suffix to show instead (a
+    /// share a name, and the pin. `place` goes before that suffix (a
     /// filtered row names the user's folder the file is in).
     fn file_row_content(
         &self,
@@ -4531,11 +4531,13 @@ impl App {
         }
         content.append(&label);
         {
-            let folder = place.map(str::to_string).or_else(|| {
-                let twin = self.files_dup_names.borrow().contains(&name);
-                let parent = path.parent().and_then(Path::file_name).filter(|_| twin)?;
-                Some(parent.to_string_lossy().into_owned())
-            });
+            let twin = self.files_dup_names.borrow().contains(&name);
+            let parent = path.parent().and_then(Path::file_name).filter(|_| twin);
+            let parent = parent.map(|p| p.to_string_lossy().into_owned());
+            let folder = match (place, parent) {
+                (Some(place), Some(parent)) => Some(format!("{place} · {parent}")),
+                (place, parent) => place.map(str::to_string).or(parent),
+            };
             if let Some(folder) = folder {
                 let suffix = gtk4::Label::new(Some(&format!("· {folder}")));
                 suffix.add_css_class("caption");
@@ -4599,7 +4601,9 @@ impl App {
         button
     }
 
-    /// Click, right-click and drag-and-drop on one row.
+    /// Click, right-click and drag-and-drop on one row. The handlers ask
+    /// their controller for the row: it owns them, so a clone of it in one
+    /// would keep every replaced row alive.
     fn files_row_controllers(self: &Rc<Self>, widget: &gtk4::Widget, item: &FileItem, row: &gtk4::TreeListRow) {
         let header = *item == FileItem::Header;
         if !header {
@@ -4626,9 +4630,9 @@ impl App {
         menu_click.set_button(gdk::BUTTON_SECONDARY);
         let state = self.clone();
         let it = item.clone();
-        let w = widget.clone();
         menu_click.connect_pressed(move |g, _, x, y| {
             g.set_state(gtk4::EventSequenceState::Claimed);
+            let Some(w) = g.widget() else { return };
             let at = state.files_menu_point(&w, x, y);
             state.files_context_menu(Some(it.clone()), at.0, at.1);
         });
@@ -4643,9 +4647,8 @@ impl App {
                 *state.files_drag.borrow_mut() = Some(it.clone());
                 Some(gdk::ContentProvider::for_value(&"bindle-files-row".to_value()))
             });
-            let w = widget.clone();
             drag.connect_drag_begin(move |source, _| {
-                source.set_icon(Some(&gtk4::WidgetPaintable::new(Some(&w))), 0, 0);
+                source.set_icon(Some(&gtk4::WidgetPaintable::new(source.widget().as_ref())), 0, 0);
             });
             let state = self.clone();
             drag.connect_drag_end(move |_, _, _| {
@@ -4666,8 +4669,8 @@ impl App {
         target.connect_accept(move |_, _| state.files_drag.borrow().is_some());
         let state = self.clone();
         let it = item.clone();
-        let w = widget.clone();
-        target.connect_motion(move |_, _, y| {
+        target.connect_motion(move |t, _, y| {
+            let Some(w) = t.widget() else { return gdk::DragAction::empty() };
             let row = marked(&w);
             clear(&row);
             let frac = y / f64::from(w.height().max(1));
@@ -4683,12 +4686,15 @@ impl App {
                 None => gdk::DragAction::empty(),
             }
         });
-        let w = widget.clone();
-        target.connect_leave(move |_| clear(&marked(&w)));
+        target.connect_leave(move |t| {
+            if let Some(w) = t.widget() {
+                clear(&marked(&w));
+            }
+        });
         let state = self.clone();
         let it = item.clone();
-        let w = widget.clone();
-        target.connect_drop(move |_, _, _, y| {
+        target.connect_drop(move |t, _, _, y| {
+            let Some(w) = t.widget() else { return false };
             clear(&marked(&w));
             let frac = y / f64::from(w.height().max(1));
             let Some(drop) = state.files_drop_place(&it, frac) else { return false };
@@ -4992,13 +4998,15 @@ impl App {
         let shown = if on { items.len() as u32 } else { self.files_tree.n_items() };
         let adj = self.files_hits_view.vadjustment();
         let scroll = adj.as_ref().map_or(0.0, |a| a.value());
-        let selected = self.files_hits_sel.selected();
+        // By item, not position: the refresh may have reordered the matches.
+        let marked = self.files_hits_sel.selected_item().and_then(|o| file_item(&o));
+        let pos = items.iter().position(|o| marked.is_some() && file_item(o.upcast_ref()) == marked);
         self.files_hits.splice(0, self.files_hits.n_items(), &items);
         if !items.is_empty() {
             if typed {
                 self.files_hits_view.scroll_to(0, gtk4::ListScrollFlags::SELECT, None);
             } else {
-                self.files_hits_sel.set_selected(selected.min(items.len() as u32 - 1));
+                self.files_hits_sel.set_selected(pos.unwrap_or(0) as u32);
                 glib::idle_add_local_once(move || {
                     if let Some(adj) = adj {
                         adj.set_value(scroll);
@@ -5045,9 +5053,11 @@ impl App {
         let click = gtk4::GestureClick::new();
         click.set_button(gdk::BUTTON_SECONDARY);
         let state = self.clone();
-        let w = content.clone();
         click.connect_pressed(move |g, _, x, y| {
             g.set_state(gtk4::EventSequenceState::Claimed);
+            // From the gesture: a clone of the row in here would keep the row
+            // alive for good, as the row owns this handler.
+            let Some(w) = g.widget() else { return };
             let (x, y) = state.files_menu_point(&w, x, y);
             state.files_context_menu(Some(item.clone()), x, y);
         });
