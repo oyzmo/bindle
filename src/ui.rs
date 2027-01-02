@@ -140,19 +140,73 @@ enum AssetRead {
 /// image starts a second one: nothing times out a dead share or connection.
 const VIEW_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// An image "View Image" is loading (see `App::view_loading`).
+/// The image "View Image" is loading (see `App::view_loading`), and the loads
+/// running for it: more than one once an earlier one seemed to have stalled.
 struct ViewLoad {
     dest: String,
     /// The document it was asked for in: another can use the same path.
     doc_gen: u64,
-    /// `view_seq` of the newest load for it.
-    seq: u64,
-    started: std::time::Instant,
+    /// `view_seq` of the first and the newest load. Anything older than the
+    /// first was started for an earlier request.
+    first: u64,
+    newest: u64,
+    running: u32,
+    /// When the newest load started; None once it has failed.
+    started: Option<std::time::Instant>,
+}
+
+/// What to do about a "View Image" load that finished.
+#[derive(Debug, PartialEq)]
+enum ViewDone {
+    Show,
+    ReportFailure,
+    Ignore,
 }
 
 impl ViewLoad {
+    fn new(dest: &str, doc_gen: u64, seq: u64) -> Self {
+        let started = Some(std::time::Instant::now());
+        ViewLoad { dest: dest.to_string(), doc_gen, first: seq, newest: seq, running: 1, started }
+    }
+
     fn is_for(&self, dest: &str, doc_gen: u64) -> bool {
         self.dest == dest && self.doc_gen == doc_gen
+    }
+
+    /// Another load for the same image, beside those still running.
+    fn add(&mut self, seq: u64) {
+        self.newest = seq;
+        self.running += 1;
+        self.started = Some(std::time::Instant::now());
+    }
+
+    /// Whether a click should wait for the newest load rather than add one.
+    fn is_fresh(&self) -> bool {
+        self.started.is_some_and(|started| started.elapsed() < VIEW_RETRY_AFTER)
+    }
+
+    /// Settle load `seq` in `current`, which is cleared once the image shows
+    /// or nothing is running for it any more. The first load to succeed is
+    /// shown — except that a local file may have been edited since an older
+    /// one read it, so there only the newest counts. Only the newest reports
+    /// failure, and an older one may still succeed after that.
+    fn finish(current: &mut Option<ViewLoad>, seq: u64, ok: bool, remote: bool) -> ViewDone {
+        let Some(load) = current.as_mut().filter(|load| seq >= load.first) else {
+            return ViewDone::Ignore;
+        };
+        let newest = load.newest == seq;
+        if ok && (remote || newest) {
+            *current = None;
+            return ViewDone::Show;
+        }
+        load.running -= 1;
+        if newest {
+            load.started = None;
+        }
+        if load.running == 0 {
+            *current = None;
+        }
+        if newest { ViewDone::ReportFailure } else { ViewDone::Ignore }
     }
 }
 
@@ -4035,48 +4089,33 @@ impl App {
     fn view_image(self: &Rc<Self>, dest: &str) {
         let doc_gen = self.doc_gen.get();
         // Clicked again while it loads: wait for that load rather than start
-        // over, unless it may have stalled. Then another one runs beside it
-        // and the first to finish is shown.
-        if self
-            .view_loading
-            .borrow()
-            .as_ref()
-            .is_some_and(|load| load.is_for(dest, doc_gen) && load.started.elapsed() < VIEW_RETRY_AFTER)
-        {
+        // over, unless it may have stalled. Then another runs beside it.
+        let again = self.view_loading.borrow().as_ref().is_some_and(|load| load.is_for(dest, doc_gen));
+        if again && self.view_loading.borrow().as_ref().is_some_and(ViewLoad::is_fresh) {
             return;
         }
         let separate = self.image_window.get();
-        self.view_loading.replace(None);
         let remote = external_link(dest);
         if separate && remote && viewer::raise(dest) {
+            self.view_loading.replace(None);
             return;
         }
         let seq = self.view_seq.get().wrapping_add(1);
         self.view_seq.set(seq);
-        self.view_loading.replace(Some(ViewLoad {
-            dest: dest.to_string(),
-            doc_gen,
-            seq,
-            started: std::time::Instant::now(),
-        }));
+        match &mut *self.view_loading.borrow_mut() {
+            Some(load) if again => load.add(seq),
+            loading => *loading = Some(ViewLoad::new(dest, doc_gen, seq)),
+        }
         let state = self.clone();
         let shown = dest.to_string();
         let title = dest.rsplit('/').next().unwrap_or(dest).to_string();
         let title = bundle::decode_dest(&title);
         self.load_original(dest, move |original| {
-            // A stalled load that fails at last says nothing about the one
-            // started after it, so only the newest may report failure.
-            let wanted = state
-                .view_loading
-                .borrow()
-                .as_ref()
-                .is_some_and(|load| load.is_for(&shown, doc_gen) && (original.is_some() || load.seq == seq));
-            if !wanted {
-                return;
-            }
-            state.view_loading.replace(None);
-            let Some((texture, hash)) = original else {
-                return state.toast("Could not read the image");
+            let done = ViewLoad::finish(&mut state.view_loading.borrow_mut(), seq, original.is_some(), remote);
+            let (texture, hash) = match (done, original) {
+                (ViewDone::Show, Some(original)) => original,
+                (ViewDone::ReportFailure, _) => return state.toast("Could not read the image"),
+                _ => return,
             };
             let key = if remote { shown } else { format!("{shown}#{hash:x}") };
             viewer::show(&texture, &title, &key, &state.window, separate);
@@ -8344,6 +8383,41 @@ fn md_filters() -> gio::ListStore {
 mod tests {
     use super::{markdown_dest, markdown_label, path_variant, pinned_first, variant_path};
     use std::path::PathBuf;
+
+    #[test]
+    fn overlapping_image_loads_settle_on_the_right_one() {
+        use super::{ViewDone::*, ViewLoad};
+        let two = || {
+            let mut load = ViewLoad::new("a.png", 1, 5);
+            load.add(6);
+            Some(load)
+        };
+        // Web: the first to finish is shown, the other ignored.
+        let mut cur = two();
+        assert_eq!(ViewLoad::finish(&mut cur, 5, true, true), Show);
+        assert_eq!(ViewLoad::finish(&mut cur, 6, true, true), Ignore);
+        // The newest fails: said at once, a click may retry, and the older
+        // load can still deliver.
+        let mut cur = two();
+        assert_eq!(ViewLoad::finish(&mut cur, 6, false, true), ReportFailure);
+        assert!(!cur.as_ref().unwrap().is_fresh());
+        assert_eq!(ViewLoad::finish(&mut cur, 5, true, true), Show);
+        // Local: the older read may predate an edit, so the newest is shown.
+        let mut cur = two();
+        assert_eq!(ViewLoad::finish(&mut cur, 5, true, false), Ignore);
+        assert_eq!(ViewLoad::finish(&mut cur, 6, true, false), Show);
+        // Both fail: one message, and nothing left pending.
+        let mut cur = two();
+        assert_eq!(ViewLoad::finish(&mut cur, 5, false, true), Ignore);
+        assert!(cur.as_ref().unwrap().is_fresh());
+        assert_eq!(ViewLoad::finish(&mut cur, 6, false, true), ReportFailure);
+        assert!(cur.is_none());
+        // Loads from before the current request don't touch it.
+        let mut cur = Some(ViewLoad::new("a.png", 1, 9));
+        assert_eq!(ViewLoad::finish(&mut cur, 6, false, true), Ignore);
+        assert_eq!(ViewLoad::finish(&mut cur, 6, true, true), Ignore);
+        assert_eq!(cur.unwrap().running, 1);
+    }
 
     #[test]
     fn non_utf8_paths_survive_an_action_target() {
