@@ -15,7 +15,7 @@ Sidebar + editor with draggable dividers, an optional horizontal layout (editor 
 <details>
 <summary><b>Files panel</b></summary>
 
-Your recent files as a quiet list in the sidebar that doesn't reshuffle while you click through it, plus folders of your own to sort documents into (drag and drop, or right-click → Move to Folder; nothing moves on disk). Pin a file to keep it at the top of its list; right-click → Open Location shows it in GNOME Files. A file that has gone missing stays in its folder, dimmed, until you Locate it or remove it.
+Your recent files as a quiet list in the sidebar that doesn't reshuffle while you click through it, plus folders of your own to sort documents into (drag and drop, or right-click → Move to Folder; nothing moves on disk). Pin a file to keep it at the top of its list; right-click → Open Location shows it in GNOME Files. <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>F</kbd> (or just typing in the list) filters it by file or folder name; <kbd>Enter</kbd> opens the top match. A file that has gone missing stays in its folder, dimmed, until you Locate it or remove it.
 
 </details>
 <details>
@@ -110,7 +110,7 @@ Undo/redo (<kbd>Ctrl</kbd>+<kbd>Z</kbd>), <kbd>Ctrl</kbd>+<kbd>B</kbd>/<kbd>Ctrl
 Grab the latest `.flatpak` bundle from [GitHub Releases](https://github.com/oyzmo/bindle/releases/latest) or [oyzmo.no/apps](https://oyzmo.no/apps) and install it:
 
 ```sh
-flatpak install bindle-1.47.16.flatpak
+flatpak install bindle-1.48.0.flatpak
 ```
 
 or just double-click it in GNOME Software. Works on any Linux desktop with Flatpak set up; the GNOME runtime is fetched automatically if you don't have it.
@@ -134,8 +134,8 @@ flatpak-builder --user --install --force-clean build-dir no.oyzmo.Bindle.yml
 First download the source zip (`bindle-<version>-src.zip`) from [GitHub Releases](https://github.com/oyzmo/bindle/releases/latest) or [oyzmo.no/apps](https://oyzmo.no/apps) and unpack it:
 
 ```sh
-unzip bindle-1.47.16-src.zip
-cd bindle-1.47.16
+unzip bindle-1.48.0-src.zip
+cd bindle-1.48.0
 ```
 
 Then run the helper menu:
@@ -157,6 +157,7 @@ Manual build: `cargo build --release` (needs GTK4 ≥ 4.14 and Libadwaita ≥ 1.
 | Ctrl+S / Ctrl+Shift+S | Save / Save As |
 | Ctrl+P | Print |
 | Ctrl+F | Find (Enter / Shift+Enter: next / previous) |
+| Ctrl+Shift+F | Filter the Files panel (Enter opens the top match, Esc closes) |
 | Ctrl+Space (or Ctrl+/, Ctrl++) | Insert element at cursor |
 | Ctrl+B / Ctrl+I | Bold / Italic |
 | Ctrl+Z / Ctrl+Shift+Z | Undo / Redo |

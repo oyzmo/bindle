@@ -255,6 +255,18 @@ pub struct App {
     files_sel: gtk4::SingleSelection,
     /// Shown over an empty list (a ListView has no placeholder).
     files_empty: gtk4::Label,
+    /// The filter (Ctrl+Shift+F, `files-filter`): an entry under the
+    /// panel's header, hidden until asked for. While it holds text the
+    /// stack shows `files_hits`, a flat list of matches, and the tree
+    /// behind it is left exactly as it was.
+    files_filter: gtk4::SearchEntry,
+    files_filter_btn: gtk4::ToggleButton,
+    files_filtering: Cell<bool>,
+    files_stack: gtk4::Stack,
+    files_hits: gio::ListStore,
+    files_hits_sel: gtk4::SingleSelection,
+    files_hits_view: gtk4::ListView,
+    files_overlay: gtk4::Overlay,
     /// One context menu for every row, refilled per click — unparenting a
     /// fresh one on `closed` can drop the action it fires.
     files_menu: gio::Menu,
@@ -816,7 +828,20 @@ impl App {
         files_empty.set_valign(gtk4::Align::Start);
         files_empty.set_can_target(false);
         let files_overlay = gtk4::Overlay::new();
-        files_overlay.set_child(Some(&files_scroll));
+        let files_hits = gio::ListStore::new::<glib::BoxedAnyObject>();
+        let files_hits_sel = gtk4::SingleSelection::new(Some(files_hits.clone()));
+        let files_hits_view =
+            gtk4::ListView::new(Some(files_hits_sel.clone()), None::<gtk4::ListItemFactory>);
+        files_hits_view.add_css_class("navigation-sidebar");
+        let hits_scroll = gtk4::ScrolledWindow::builder()
+            .child(&files_hits_view)
+            .vexpand(true)
+            .hscrollbar_policy(gtk4::PolicyType::Never)
+            .build();
+        let files_stack = gtk4::Stack::new();
+        files_stack.add_named(&files_scroll, Some("tree"));
+        files_stack.add_named(&hits_scroll, Some("hits"));
+        files_overlay.set_child(Some(&files_stack));
         files_overlay.add_overlay(&files_empty);
         files_overlay.set_vexpand(true);
         let (files_panel, _) = section("Files", None, &files_overlay);
@@ -825,17 +850,34 @@ impl App {
             .tooltip_text("New Folder")
             .action_name("win.files-new-folder-root")
             .css_classes(["flat", "files-header-btn"])
-            .hexpand(true)
-            .halign(gtk4::Align::End)
             .valign(gtk4::Align::Center)
+            .build();
+        let files_filter_btn = gtk4::ToggleButton::builder()
+            .icon_name("system-search-symbolic")
+            .tooltip_text("Filter Files (Ctrl+Shift+F)")
+            .css_classes(["flat", "files-header-btn"])
+            .valign(gtk4::Align::Center)
+            .build();
+        let files_filter = gtk4::SearchEntry::builder()
+            .placeholder_text("Filter files…")
+            .margin_start(8)
             .margin_end(8)
+            .visible(false)
             .build();
         if let Some(header) = files_panel.first_child().and_downcast::<gtk4::Box>() {
-            header.append(&new_folder_btn);
+            let buttons = gtk4::Box::new(gtk4::Orientation::Horizontal, 2);
+            buttons.set_hexpand(true);
+            buttons.set_halign(gtk4::Align::End);
+            buttons.set_margin_end(8);
+            buttons.append(&files_filter_btn);
+            buttons.append(&new_folder_btn);
+            header.append(&buttons);
+            files_panel.insert_child_after(&files_filter, Some(&header));
         }
         let files_menu = gio::Menu::new();
         let files_popover = gtk4::PopoverMenu::from_model(Some(&files_menu));
-        files_popover.set_parent(&files_view);
+        // On the overlay, which both the tree and the filtered list sit in.
+        files_popover.set_parent(&files_overlay);
         files_popover.set_has_arrow(false);
         files_popover.set_halign(gtk4::Align::Start);
 
@@ -1181,6 +1223,14 @@ impl App {
             files_tree,
             files_sel,
             files_empty,
+            files_filter,
+            files_filter_btn,
+            files_filtering: Cell::new(false),
+            files_stack,
+            files_hits,
+            files_hits_sel,
+            files_hits_view,
+            files_overlay,
             files_menu,
             files_popover,
             files_menu_target: RefCell::new(None),
@@ -1846,8 +1896,12 @@ impl App {
         let click = gtk4::GestureClick::new();
         click.set_button(gdk::BUTTON_SECONDARY);
         let state = self.clone();
-        click.connect_pressed(move |_, _, x, y| state.files_context_menu(None, x, y));
+        click.connect_pressed(move |_, _, x, y| {
+            let (x, y) = state.files_menu_point(&state.files_view, x, y);
+            state.files_context_menu(None, x, y);
+        });
         self.files_view.add_controller(click);
+        self.connect_files_filter();
 
         // Close: persist layout, confirm if there are unsaved changes.
         let state = self.clone();
@@ -1876,11 +1930,20 @@ impl App {
     }
 
     fn register_actions(self: &Rc<Self>) {
-        let actions: [(&str, Box<dyn Fn(&Rc<App>)>); 18] = [
+        let actions: [(&str, Box<dyn Fn(&Rc<App>)>); 19] = [
             ("new", Box::new(|s| s.new_file())),
             ("headings-raise", Box::new(|s| s.shift_headings(-1))),
             ("headings-lower", Box::new(|s| s.shift_headings(1))),
             ("find", Box::new(|s| s.show_find())),
+            ("files-filter", Box::new(|s| {
+                // Pressed again while typing in it: close, as a toggle would.
+                let typing = s.files_filter.focus_child().is_some();
+                if s.files_filtering.get() && typing {
+                    s.close_files_filter(true);
+                } else {
+                    s.open_files_filter();
+                }
+            })),
             ("fold-all", Box::new(|s| s.toggle_fold_all())),
             ("open", Box::new(|s| s.open_dialog())),
             ("open-bundle", Box::new(|s| s.open_bundle_dialog())),
@@ -2248,6 +2311,7 @@ impl App {
             let shown = !state.show_files.get();
             action.set_state(&shown.to_variant());
             state.show_files.set(shown);
+            state.close_files_filter(false);
             state.apply_panels();
             if shown {
                 state.fit_files_panel();
@@ -4365,7 +4429,7 @@ impl App {
             }
             i += 1;
         }
-        self.files_empty.set_visible(self.files_tree.n_items() == 0);
+        self.update_files_hits(false);
         self.select_current_file();
         // Rebuilding must not move the list. Only when the selection moved
         // to another row (a newly opened document) is it scrolled into view —
@@ -4423,11 +4487,11 @@ impl App {
             }
             FileItem::File(id) => {
                 let Some(entry) = self.collections.borrow().file(*id).cloned() else { return };
-                self.file_row_content(&content, &entry.path, entry.pinned, Some(*id));
+                self.file_row_content(&content, &entry.path, entry.pinned, Some(*id), None);
             }
             FileItem::Recent(path) => {
                 let pinned = self.frozen_files.borrow().contains(path);
-                self.file_row_content(&content, path, pinned, None);
+                self.file_row_content(&content, path, pinned, None, None);
             }
         }
         let widget: gtk4::Widget = if header {
@@ -4446,8 +4510,16 @@ impl App {
     }
 
     /// Name (path in the tooltip), a dim folder suffix where two entries
-    /// share a name, and the pin.
-    fn file_row_content(&self, content: &gtk4::Box, path: &Path, pinned: bool, filed: Option<u64>) {
+    /// share a name, and the pin. `place` is the suffix to show instead (a
+    /// filtered row names the user's folder the file is in).
+    fn file_row_content(
+        &self,
+        content: &gtk4::Box,
+        path: &Path,
+        pinned: bool,
+        filed: Option<u64>,
+        place: Option<&str>,
+    ) {
         let name = file_label(&path.to_path_buf());
         let missing = filed.is_some() && self.missing_files.borrow().contains(path);
         let label = gtk4::Label::new(Some(&name));
@@ -4458,8 +4530,12 @@ impl App {
             label.add_css_class("files-missing");
         }
         content.append(&label);
-        if self.files_dup_names.borrow().contains(&name) {
-            let folder = path.parent().and_then(Path::file_name).map(|f| f.to_string_lossy());
+        {
+            let folder = place.map(str::to_string).or_else(|| {
+                let twin = self.files_dup_names.borrow().contains(&name);
+                let parent = path.parent().and_then(Path::file_name).filter(|_| twin)?;
+                Some(parent.to_string_lossy().into_owned())
+            });
             if let Some(folder) = folder {
                 let suffix = gtk4::Label::new(Some(&format!("· {folder}")));
                 suffix.add_css_class("caption");
@@ -4553,9 +4629,7 @@ impl App {
         let w = widget.clone();
         menu_click.connect_pressed(move |g, _, x, y| {
             g.set_state(gtk4::EventSequenceState::Claimed);
-            let at = w
-                .compute_point(&state.files_view, &gtk4::graphene::Point::new(x as f32, y as f32))
-                .map_or((x, y), |p| (p.x() as f64, p.y() as f64));
+            let at = state.files_menu_point(&w, x, y);
             state.files_context_menu(Some(it.clone()), at.0, at.1);
         });
         widget.add_controller(menu_click);
@@ -4771,6 +4845,226 @@ impl App {
                 state.update_files_panel();
             }
         });
+    }
+
+    /// A point in one of the Files lists, for the context menu's parent.
+    fn files_menu_point(&self, from: &impl IsA<gtk4::Widget>, x: f64, y: f64) -> (f64, f64) {
+        from.compute_point(&self.files_overlay, &gtk4::graphene::Point::new(x as f32, y as f32))
+            .map_or((x, y), |p| (p.x() as f64, p.y() as f64))
+    }
+
+    /// The filter's entry, button and flat list of matches.
+    fn connect_files_filter(self: &Rc<Self>) {
+        let state = self.clone();
+        self.files_filter_btn.connect_clicked(move |_| {
+            if state.files_filtering.get() {
+                state.close_files_filter(true);
+            } else {
+                state.open_files_filter();
+            }
+        });
+        // `changed`, not the delayed `search-changed`: Enter straight after
+        // typing must open what the text says.
+        let state = self.clone();
+        self.files_filter.connect_changed(move |_| state.update_files_hits(true));
+        let state = self.clone();
+        self.files_filter.connect_stop_search(move |_| state.close_files_filter(true));
+        let state = self.clone();
+        self.files_filter.connect_activate(move |_| state.files_hit_open(state.files_hits_sel.selected()));
+        let keys = gtk4::EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let state = self.clone();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            let n = state.files_hits.n_items();
+            if !matches!(key, gdk::Key::Down | gdk::Key::KP_Down) || n == 0 {
+                return glib::Propagation::Proceed;
+            }
+            // The top match is already marked, so Down goes to the next.
+            let pos = (state.files_hits_sel.selected() + 1).min(n - 1);
+            let flags = gtk4::ListScrollFlags::FOCUS | gtk4::ListScrollFlags::SELECT;
+            state.files_hits_view.scroll_to(pos, flags, None);
+            glib::Propagation::Stop
+        });
+        self.files_filter.add_controller(keys);
+
+        let factory = gtk4::SignalListItemFactory::new();
+        let state = self.clone();
+        factory.connect_bind(move |_, obj| {
+            let Some(li) = obj.downcast_ref::<gtk4::ListItem>() else { return };
+            if let Some(item) = li.item().and_then(|o| file_item(&o)) {
+                state.bind_files_hit(li, item);
+            }
+        });
+        self.files_hits_view.set_factory(Some(&factory));
+        let state = self.clone();
+        self.files_hits_view.connect_activate(move |_, pos| state.files_hit_open(pos));
+        let keys = gtk4::EventControllerKey::new();
+        keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
+        let state = self.clone();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            match key {
+                gdk::Key::Escape => state.close_files_filter(true),
+                gdk::Key::Up | gdk::Key::KP_Up if state.files_hits_sel.selected() == 0 => {
+                    state.files_filter.grab_focus();
+                }
+                _ => return glib::Propagation::Proceed,
+            }
+            glib::Propagation::Stop
+        });
+        self.files_hits_view.add_controller(keys);
+
+        // Typing with either list focused goes into the filter, as in Files.
+        // Bubble phase: the tree's own keys (+ and − fold a folder) go first.
+        for view in [&self.files_view, &self.files_hits_view] {
+            let keys = gtk4::EventControllerKey::new();
+            let state = self.clone();
+            keys.connect_key_pressed(move |_, key, _, mods| {
+                let held = gdk::ModifierType::CONTROL_MASK
+                    | gdk::ModifierType::ALT_MASK
+                    | gdk::ModifierType::SUPER_MASK;
+                let Some(c) = key.to_unicode().filter(|c| !c.is_control() && !c.is_whitespace()) else {
+                    return glib::Propagation::Proceed;
+                };
+                if mods.intersects(held) {
+                    return glib::Propagation::Proceed;
+                }
+                let text = format!("{}{c}", state.files_filter.text());
+                state.open_files_filter();
+                state.files_filter.set_text(&text);
+                state.files_filter.set_position(-1);
+                glib::Propagation::Stop
+            });
+            view.add_controller(keys);
+        }
+    }
+
+    fn open_files_filter(self: &Rc<Self>) {
+        if !self.files_filtering.replace(true) {
+            self.files_filter.set_visible(true);
+            self.files_filter_btn.set_active(true);
+            if !self.show_files.get() {
+                self.apply_panels();
+            }
+        }
+        self.files_filter.grab_focus();
+    }
+
+    /// Back to the tree. `focus`: hand the keyboard to the document.
+    fn close_files_filter(self: &Rc<Self>, focus: bool) {
+        if !self.files_filtering.replace(false) {
+            return;
+        }
+        // Before the entry goes, or GTK passes the focus on to a neighbour.
+        if focus {
+            self.find_target().1.grab_focus();
+        }
+        self.files_filter.set_text("");
+        self.files_filter.set_visible(false);
+        self.files_filter_btn.set_active(false);
+        if !self.show_files.get() {
+            self.apply_panels();
+        }
+        self.scroll_to_current_file();
+    }
+
+    /// Show the matches for the filter's text, or the tree when it is empty.
+    /// `typed`: the text changed, so start from the best match again;
+    /// otherwise the documents did, and the list stays where it was.
+    fn update_files_hits(&self, typed: bool) {
+        let query = self.files_filter.text();
+        let on = !query.trim().is_empty();
+        let items: Vec<glib::BoxedAnyObject> = if on {
+            let tree = self.collections.borrow();
+            let loose: Vec<PathBuf> =
+                self.files_order.borrow().iter().filter(|p| !tree.contains_path(p)).cloned().collect();
+            tree.filter(&query, &loose, &self.recent_files.borrow())
+                .into_iter()
+                .map(|hit| {
+                    glib::BoxedAnyObject::new(match hit.id {
+                        Some(id) => FileItem::File(id),
+                        None => FileItem::Recent(hit.path),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let shown = if on { items.len() as u32 } else { self.files_tree.n_items() };
+        let adj = self.files_hits_view.vadjustment();
+        let scroll = adj.as_ref().map_or(0.0, |a| a.value());
+        let selected = self.files_hits_sel.selected();
+        self.files_hits.splice(0, self.files_hits.n_items(), &items);
+        if !items.is_empty() {
+            if typed {
+                self.files_hits_view.scroll_to(0, gtk4::ListScrollFlags::SELECT, None);
+            } else {
+                self.files_hits_sel.set_selected(selected.min(items.len() as u32 - 1));
+                glib::idle_add_local_once(move || {
+                    if let Some(adj) = adj {
+                        adj.set_value(scroll);
+                    }
+                });
+            }
+        }
+        self.files_stack.set_visible_child_name(if on { "hits" } else { "tree" });
+        self.files_empty.set_label(if on { "No matching files" } else { "No recent documents" });
+        self.files_empty.set_visible(shown == 0);
+    }
+
+    /// One row of the filtered list: no expander and no drag-and-drop, since
+    /// a place in this list means nothing in the real one.
+    fn bind_files_hit(self: &Rc<Self>, li: &gtk4::ListItem, item: FileItem) {
+        let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        match &item {
+            FileItem::File(id) => {
+                let tree = self.collections.borrow();
+                let Some(entry) = tree.file(*id) else { return };
+                let parent = tree.parent(*id);
+                let place = tree.folder_list().into_iter().find(|(f, _)| Some(*f) == parent);
+                let place = place.as_ref().map(|(_, label)| label.as_str());
+                self.file_row_content(&content, &entry.path, entry.pinned, Some(*id), place);
+            }
+            FileItem::Recent(path) => {
+                let pinned = self.frozen_files.borrow().contains(path);
+                self.file_row_content(&content, path, pinned, None, None);
+            }
+            _ => return,
+        }
+        let click = gtk4::GestureClick::new();
+        click.set_button(gdk::BUTTON_PRIMARY);
+        let state = self.clone();
+        let it = item.clone();
+        click.connect_released(move |_, n, _, _| {
+            if n == 1 {
+                // The row goes away with the filter: not under its own click.
+                let (s, it) = (state.clone(), it.clone());
+                glib::idle_add_local_once(move || s.open_files_hit(&it));
+            }
+        });
+        content.add_controller(click);
+        let click = gtk4::GestureClick::new();
+        click.set_button(gdk::BUTTON_SECONDARY);
+        let state = self.clone();
+        let w = content.clone();
+        click.connect_pressed(move |g, _, x, y| {
+            g.set_state(gtk4::EventSequenceState::Claimed);
+            let (x, y) = state.files_menu_point(&w, x, y);
+            state.files_context_menu(Some(item.clone()), x, y);
+        });
+        content.add_controller(click);
+        li.set_child(Some(&content));
+    }
+
+    fn files_hit_open(self: &Rc<Self>, pos: u32) {
+        if let Some(item) = self.files_hits.item(pos).and_then(|o| file_item(&o)) {
+            self.open_files_hit(&item);
+        }
+    }
+
+    /// Open a match: the filter has done its job, so it closes.
+    fn open_files_hit(self: &Rc<Self>, item: &FileItem) {
+        self.close_files_filter(true);
+        self.files_open(item);
     }
 
     fn files_open(self: &Rc<Self>, item: &FileItem) {
@@ -5493,7 +5787,7 @@ impl App {
     }
 
     /// Size the Files panel to `FILES_ROWS` rows, once per install (and once
-    /// for settings from before the history grew to 50). Measured from real
+    /// for settings from before the history grew past 10). Measured from real
     /// rows, so it follows the font; capped at half the sidebar so Insert
     /// and Preview keep room. Vertical layout only — in the horizontal one
     /// the divider is a width. With no rows yet it waits for a later launch.
@@ -5891,7 +6185,8 @@ impl App {
         let bottom = self.show_preview.get() && usable;
         // Files is navigation, not a view of the document, so it stays for
         // every kind.
-        let files = self.show_files.get();
+        // The filter shows a hidden panel for as long as it is open.
+        let files = self.show_files.get() || self.files_filtering.get();
         self.files_panel.set_visible(files);
         self.top_panel.set_visible(insert);
         self.bottom_panel.set_visible(bottom);

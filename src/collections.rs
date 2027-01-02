@@ -57,6 +57,16 @@ impl Node {
     }
 }
 
+/// A document found by `Tree::filter`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hit {
+    /// Its node, or None for one from the recent list.
+    pub id: Option<u64>,
+    pub path: PathBuf,
+    /// The folders around it ("Work / Drafts"); empty for a recent one.
+    pub folder: String,
+}
+
 /// Where a dragged item lands, relative to a target node.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Place {
@@ -233,6 +243,57 @@ impl Tree {
         let mut out = Vec::new();
         go(&self.folders, "", &mut out);
         out
+    }
+
+    /// Documents matching the Files panel's filter, best first. `loose` are
+    /// the panel's recent rows, `history` the recent files, newest first.
+    /// Every word must appear in the file name or in the names of the
+    /// folders around it — never in the path on disk, where a word like
+    /// "home" would match everything. File-name matches come before
+    /// folder-only ones, names starting with the query before the rest, and
+    /// within a group the most recently opened.
+    pub fn filter(&self, query: &str, loose: &[PathBuf], history: &[PathBuf]) -> Vec<Hit> {
+        fn go(nodes: &[Node], folder: &str, out: &mut Vec<Hit>) {
+            for n in display(nodes) {
+                match n {
+                    Node::Folder(f) if folder.is_empty() => go(&f.children, &f.name, out),
+                    Node::Folder(f) => go(&f.children, &format!("{folder} / {}", f.name), out),
+                    Node::File(f) => out.push(Hit {
+                        id: Some(f.id),
+                        path: f.path.clone(),
+                        folder: folder.to_string(),
+                    }),
+                }
+            }
+        }
+        let query = query.trim().to_lowercase();
+        let words: Vec<&str> = query.split_whitespace().collect();
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let mut all = Vec::new();
+        go(&self.folders, "", &mut all);
+        all.extend(loose.iter().map(|p| Hit { id: None, path: p.clone(), folder: String::new() }));
+        let mut hits: Vec<((u8, usize), Hit)> = all
+            .into_iter()
+            .filter_map(|hit| {
+                let name = hit.path.file_name()?.to_string_lossy().to_lowercase();
+                let folder = hit.folder.to_lowercase();
+                let rank = if name.starts_with(&query) {
+                    0
+                } else if words.iter().all(|w| name.contains(w)) {
+                    1
+                } else if words.iter().all(|w| name.contains(w) || folder.contains(w)) {
+                    2
+                } else {
+                    return None;
+                };
+                let age = history.iter().position(|p| *p == hit.path).unwrap_or(usize::MAX);
+                Some(((rank, age), hit))
+            })
+            .collect();
+        hits.sort_by_key(|(key, _)| *key);
+        hits.into_iter().map(|(_, hit)| hit).collect()
     }
 
     /// New folder at the end of `parent` (or of the root). None if the
@@ -636,6 +697,32 @@ mod tests {
 
     fn p(s: &str) -> PathBuf {
         PathBuf::from(s)
+    }
+
+    #[test]
+    fn filter_ranks_names_over_folders_and_ignores_disk_paths() {
+        let mut t = Tree::default();
+        let work = t.add_folder(None, "Work").unwrap();
+        let drafts = t.add_folder(Some(work), "Ærlige Drafts").unwrap();
+        t.place_file(&p("/home/x/budget.md"), false, Place::Into(work));
+        t.place_file(&p("/home/x/old-notes.md"), false, Place::Into(drafts));
+        let loose = [p("/home/x/Notes.md"), p("/home/x/my notes.md"), p("/home/x/work.md")];
+        let history = [p("/home/x/old-notes.md"), p("/home/x/my notes.md")];
+        let names = |q: &str| -> Vec<String> {
+            t.filter(q, &loose, &history)
+                .iter()
+                .map(|h| h.path.file_name().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+        // Prefix first, then the most recently opened.
+        assert_eq!(names("NOTES"), ["Notes.md", "old-notes.md", "my notes.md"]);
+        // A folder's name lists what is in it, nested folders included.
+        assert_eq!(names("work"), ["work.md", "old-notes.md", "budget.md"]);
+        // Words may hit the name and the folder, in any order.
+        assert_eq!(names("old ærlige"), ["old-notes.md"]);
+        assert_eq!(t.filter("old", &loose, &history)[0].folder, "Work / Ærlige Drafts");
+        assert!(names("home").is_empty());
+        assert!(names("  ").is_empty());
     }
 
     /// Work { a, Drafts { b } }, Home {}

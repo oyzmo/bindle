@@ -53,10 +53,11 @@ fn main() -> glib::ExitCode {
         ui::load_css();
         // Opened pack attachments of instances that did not quit cleanly.
         bindle::bundle::sweep_attachments();
-        let accels: [(&str, &[&str]); 10] = [
+        let accels: [(&str, &[&str]); 11] = [
             ("win.new", &["<Control>n"]),
             ("win.print", &["<Control>p"]),
             ("win.find", &["<Control>f"]),
+            ("win.files-filter", &["<Control><Shift>f"]),
             ("win.view-mode", &["<Control>e"]),
             ("win.open", &["<Control>o"]),
             ("win.save", &["<Control>s"]),

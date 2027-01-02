@@ -105,7 +105,7 @@ pub struct Settings {
 }
 
 /// Documents kept in the recent history, which the Files panel shows.
-pub const RECENT_MAX: usize = 50;
+pub const RECENT_MAX: usize = 100;
 
 /// Of those, the ones the "Open Recent" menu lists: a menu taller than the
 /// screen is no use.
