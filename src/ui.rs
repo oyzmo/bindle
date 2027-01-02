@@ -5055,7 +5055,10 @@ impl App {
             if n == 1 {
                 // The row goes away with the filter: not under its own click.
                 let (s, it) = (state.clone(), it.clone());
-                glib::idle_add_local_once(move || s.open_files_hit(&it));
+                glib::idle_add_local_once(move || {
+                    s.shield_files_tree();
+                    s.open_files_hit(&it);
+                });
             }
         });
         content.add_controller(click);
@@ -5078,6 +5081,23 @@ impl App {
         if let Some(item) = self.files_hits.item(pos).and_then(|o| file_item(&o)) {
             self.open_files_hit(&item);
         }
+    }
+
+    /// Keep the pointer off the tree for a double-click's length: it takes
+    /// the matches' place under the pointer, and the second click of a double
+    /// click on a match would open or fold whatever row came up there.
+    fn shield_files_tree(&self) {
+        let Some(tree) = self.files_stack.child_by_name("tree") else { return };
+        let ms = u64::try_from(tree.settings().gtk_double_click_time()).unwrap_or(400);
+        tree.set_can_target(false);
+        // Below the priority of input: a click that waited while the document
+        // loaded must still find the tree shielded.
+        let end = move || {
+            tree.set_can_target(true);
+            glib::ControlFlow::Break
+        };
+        let wait = Duration::from_millis(ms);
+        glib::timeout_add_local_full(wait, glib::Priority::DEFAULT_IDLE, end);
     }
 
     /// Open a match: the filter has done its job, so it closes.

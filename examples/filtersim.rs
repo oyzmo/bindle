@@ -89,15 +89,29 @@ fn marked_row(app: &adw::Application) -> (u32, String) {
 
 /// Right-click the row showing `name`, which opens its context menu.
 fn right_click(app: &adw::Application, name: &str) {
+    row_click(app, name, gtk4::gdk::BUTTON_SECONDARY).emit_by_name::<()>("pressed", &[&1i32, &1f64, &1f64]);
+}
+
+/// The gesture for `button` on the row showing `name`.
+fn row_click(app: &adw::Application, name: &str, button: u32) -> gtk4::GestureClick {
     let label = all::<gtk4::Label>(app).into_iter().find(|l| l.is_mapped() && l.text() == name).unwrap();
     let row = label.parent().unwrap();
-    let click = row
-        .observe_controllers()
+    row.observe_controllers()
         .iter::<glib::Object>()
         .filter_map(|c| c.ok().and_downcast::<gtk4::GestureClick>())
-        .find(|g| g.button() == gtk4::gdk::BUTTON_SECONDARY)
-        .unwrap();
-    click.emit_by_name::<()>("pressed", &[&1i32, &1f64, &1f64]);
+        .find(|g| g.button() == button)
+        .unwrap()
+}
+
+/// Would a click in the middle of the tree's first row reach the tree?
+fn tree_takes_clicks(app: &adw::Application) -> bool {
+    let win = app.active_window().unwrap();
+    let view = all::<gtk4::ListView>(app).into_iter().find(|v| v.is_mapped()).unwrap();
+    let row = view.first_child().unwrap();
+    let at = gtk4::graphene::Point::new(row.width() as f32 / 2.0, row.height() as f32 / 2.0);
+    let at = row.compute_point(&win, &at).unwrap();
+    let hit = win.pick(at.x().into(), at.y().into(), gtk4::PickFlags::DEFAULT);
+    hit.is_some_and(|w| w == view || w.is_ancestor(&view))
 }
 
 /// Target of the first folder in the open context menu's Move to Folder.
@@ -246,6 +260,19 @@ async fn run(app: &adw::Application) -> u32 {
     check("removing the marked match marks a neighbour", at > 0 && gone && got.0 == at, format!("row {at} -> {got:?}"));
     entry.emit_by_name::<()>("stop-search", &[]);
     sleep(300).await;
+
+    // The second click of a double click on a match must not reach the tree
+    // that has just taken the matches' place.
+    act(app, "win.files-filter");
+    entry.set_text("budget");
+    sleep(300).await;
+    row_click(app, "budget.md", gtk4::gdk::BUTTON_PRIMARY).emit_by_name::<()>("released", &[&1i32, &1f64, &1f64]);
+    sleep(100).await;
+    let (closed, during) = (!entry.is_visible(), tree_takes_clicks(app));
+    sleep(1200).await;
+    let after = tree_takes_clicks(app);
+    let ok = closed && !during && after && title(app).contains("budget.md");
+    check("a double click on a match stops there", ok, format!("closed {closed}, tree clickable {during} then {after}, {}", title(app)));
 
     act(app, "win.show-files");
     sleep(300).await;
