@@ -261,6 +261,9 @@ pub struct App {
     /// Bumped whenever `asset_reads` is cleared, so a read still in flight
     /// from before can't land in the new document's (or new pack's) cache.
     asset_gen: Cell<u64>,
+    /// Bumped by every "View Image", so an image that was slow to load can't
+    /// replace one asked for after it.
+    view_seq: Cell<u64>,
     /// True while an unsaved-changes dialog is up (blocks external opens).
     guard_active: Cell<bool>,
     modified: Cell<bool>,
@@ -1127,6 +1130,7 @@ impl App {
             staged_assets: RefCell::new(HashMap::new()),
             asset_reads: RefCell::new(HashMap::new()),
             asset_gen: Cell::new(0),
+            view_seq: Cell::new(0),
             guard_active: Cell::new(false),
             modified: Cell::new(false),
             loading: Cell::new(false),
@@ -3935,8 +3939,8 @@ impl App {
             return self.toast("Web images can't be copied; open the link instead");
         }
         let state = self.clone();
-        self.load_original(dest, move |texture| match texture {
-            Some(texture) => {
+        self.load_original(dest, move |original| match original {
+            Some((texture, _)) => {
                 state.preview.clipboard().set_texture(&texture);
                 state.toast("Image copied");
             }
@@ -3955,19 +3959,24 @@ impl App {
     }
 
     /// Decode the full-size original of an image reference — local, staged,
-    /// in a pack, or (with consent) on the web — and hand it to `then`.
+    /// in a pack, or (with consent) on the web — and hand it to `then`,
+    /// with a hash of the file's bytes.
     ///
     /// The read and decode run off the main loop: the document may live on
     /// a share that hangs, and the original can be up to `ASSET_MAX_BYTES`.
     /// The decode is at full size (this is the original, not a thumbnail),
     /// so the header is checked first, or a small file declaring a huge
     /// image would decode to gigabytes.
-    fn load_original(self: &Rc<Self>, dest: &str, then: impl FnOnce(Option<gdk::Texture>) + 'static) {
-        fn decode(bytes: Vec<u8>) -> Option<gdk::Texture> {
+    fn load_original(self: &Rc<Self>, dest: &str, then: impl FnOnce(Option<(gdk::Texture, u64)>) + 'static) {
+        fn decode(bytes: Vec<u8>) -> Option<(gdk::Texture, u64)> {
+            use std::hash::{DefaultHasher, Hash, Hasher};
             if !preview::image_size_ok(&bytes) {
                 return None;
             }
-            gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)).ok()
+            let mut hash = DefaultHasher::new();
+            bytes.hash(&mut hash);
+            let texture = gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)).ok()?;
+            Some((texture, hash.finish()))
         }
         let remote = external_link(dest).then(|| dest.to_string()).filter(|_| self.remote_allowed());
         let loc = if remote.is_some() { None } else { self.asset_loc(dest) };
@@ -3981,7 +3990,7 @@ impl App {
                 }
                 (None, None) => None,
             };
-            let texture = match bytes {
+            let original = match bytes {
                 Some(bytes) => gio::spawn_blocking(move || decode(bytes)).await.ok().flatten(),
                 None => None,
             };
@@ -3990,25 +3999,37 @@ impl App {
             if state.doc_gen.get() != doc_gen {
                 return;
             }
-            then(texture);
+            then(original);
         });
     }
 
-    /// Show an image's full-size original in the viewer dialog.
+    /// Show an image's full-size original in the viewer.
+    ///
+    /// A web image is known by its URL, so one already showing is raised
+    /// without fetching it again. A local one is known by its contents too:
+    /// another document's file can have the same relative path, and the file
+    /// may have been edited since.
     fn view_image(self: &Rc<Self>, dest: &str) {
         let separate = self.image_window.get();
-        if separate && viewer::raise(dest) {
+        let seq = self.view_seq.get().wrapping_add(1);
+        self.view_seq.set(seq);
+        let remote = external_link(dest);
+        if separate && remote && viewer::raise(dest) {
             return;
         }
         let state = self.clone();
         let shown = dest.to_string();
         let title = dest.rsplit('/').next().unwrap_or(dest).to_string();
         let title = bundle::decode_dest(&title);
-        self.load_original(dest, move |texture| {
-            let Some(texture) = texture else {
+        self.load_original(dest, move |original| {
+            if state.view_seq.get() != seq {
+                return;
+            }
+            let Some((texture, hash)) = original else {
                 return state.toast("Could not read the image");
             };
-            viewer::show(&texture, &title, &shown, &state.window, separate);
+            let key = if remote { shown } else { format!("{shown}#{hash:x}") };
+            viewer::show(&texture, &title, &key, &state.window, separate);
         });
     }
 

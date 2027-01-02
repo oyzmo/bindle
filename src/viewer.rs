@@ -88,7 +88,8 @@ impl ZoomPicture {
         picture
     }
 
-    fn size(&self) -> (f64, f64) {
+    /// The image's own size.
+    pub fn size(&self) -> (f64, f64) {
         let texture = self.imp().texture.borrow();
         let texture = texture.as_ref().expect("set in new");
         (texture.width().max(1) as f64, texture.height().max(1) as f64)
@@ -144,8 +145,8 @@ fn zoom_at(picture: &ZoomPicture, scroller: &gtk4::ScrolledWindow, target: Optio
 }
 
 /// The open viewer, if any: there is only ever one. Its key controller is
-/// kept so it can be swapped along with the content, and `dest` is the
-/// image reference it shows.
+/// kept so it can be swapped along with the content, and `key` says which
+/// image it shows (see `show`).
 ///
 /// The window is held weakly: GTK disposes of a closed window only when its
 /// last reference goes, so a strong one here kept it until the thread-locals
@@ -153,7 +154,7 @@ fn zoom_at(picture: &ZoomPicture, scroller: &gtk4::ScrolledWindow, target: Optio
 struct Viewer {
     window: glib::WeakRef<adw::Window>,
     keys: gtk4::EventControllerKey,
-    dest: String,
+    key: String,
 }
 
 impl Viewer {
@@ -168,11 +169,11 @@ thread_local! {
     static VIEWER: RefCell<Option<Viewer>> = const { RefCell::new(None) };
 }
 
-/// Bring the viewer forward if it already shows `dest`; false when the
-/// image has to be loaded first.
-pub fn raise(dest: &str) -> bool {
+/// Bring the viewer forward, zoom and all, if it already shows the image
+/// `key` stands for; false when it doesn't.
+pub fn raise(key: &str) -> bool {
     let window = VIEWER.with_borrow(|viewer| {
-        viewer.as_ref().filter(|viewer| viewer.dest == dest).and_then(Viewer::open_window)
+        viewer.as_ref().filter(|viewer| viewer.key == key).and_then(Viewer::open_window)
     });
     if let Some(window) = &window {
         window.present();
@@ -187,7 +188,14 @@ pub fn raise(dest: &str) -> bool {
 /// one, and an open one takes the new image, keeping its size and place.
 /// Otherwise an `adw::Dialog` inside `parent`, which the user can't resize
 /// and which blocks the window under it, so there can't be two either.
-pub fn show(texture: &gdk::Texture, title: &str, dest: &str, parent: &impl IsA<gtk4::Window>, separate: bool) {
+///
+/// `key` identifies the image itself, not just its reference in the text:
+/// two documents can both call theirs `assets/image.png`. One that is
+/// already showing is only raised.
+pub fn show(texture: &gdk::Texture, title: &str, key: &str, parent: &impl IsA<gtk4::Window>, separate: bool) {
+    if separate && raise(key) {
+        return;
+    }
     let (toolbar, keys, (w, h)) = content(texture);
     let parent = parent.as_ref();
     let max = (parent.width() * 9 / 10, parent.height() * 9 / 10);
@@ -216,7 +224,7 @@ pub fn show(texture: &gdk::Texture, title: &str, dest: &str, parent: &impl IsA<g
         window.set_title(Some(title));
         window.present();
         viewer.keys = keys.clone();
-        viewer.dest = dest.to_string();
+        viewer.key = key.to_string();
         Some(())
     });
     if reused.is_some() {
@@ -234,7 +242,7 @@ pub fn show(texture: &gdk::Texture, title: &str, dest: &str, parent: &impl IsA<g
         .build();
     window.add_controller(keys.clone());
     window.present();
-    VIEWER.set(Some(Viewer { window: window.downgrade(), keys, dest: dest.to_string() }));
+    VIEWER.set(Some(Viewer { window: window.downgrade(), keys, key: key.to_string() }));
 }
 
 /// The viewer's content for one image: toolbar view, the key controller to
