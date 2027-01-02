@@ -264,6 +264,9 @@ pub struct App {
     /// Bumped by every "View Image", so an image that was slow to load can't
     /// replace one asked for after it.
     view_seq: Cell<u64>,
+    /// The image "View Image" is loading now, with the `doc_gen` it was asked
+    /// for in: clicking it again waits for that load instead of restarting it.
+    view_loading: RefCell<Option<(String, u64)>>,
     /// True while an unsaved-changes dialog is up (blocks external opens).
     guard_active: Cell<bool>,
     modified: Cell<bool>,
@@ -1131,6 +1134,7 @@ impl App {
             asset_reads: RefCell::new(HashMap::new()),
             asset_gen: Cell::new(0),
             view_seq: Cell::new(0),
+            view_loading: RefCell::new(None),
             guard_active: Cell::new(false),
             modified: Cell::new(false),
             loading: Cell::new(false),
@@ -4010,13 +4014,19 @@ impl App {
     /// another document's file can have the same relative path, and the file
     /// may have been edited since.
     fn view_image(self: &Rc<Self>, dest: &str) {
+        let request = (dest.to_string(), self.doc_gen.get());
+        if self.view_loading.borrow().as_ref() == Some(&request) {
+            return;
+        }
         let separate = self.image_window.get();
         let seq = self.view_seq.get().wrapping_add(1);
         self.view_seq.set(seq);
+        self.view_loading.replace(None);
         let remote = external_link(dest);
         if separate && remote && viewer::raise(dest) {
             return;
         }
+        self.view_loading.replace(Some(request));
         let state = self.clone();
         let shown = dest.to_string();
         let title = dest.rsplit('/').next().unwrap_or(dest).to_string();
@@ -4025,6 +4035,7 @@ impl App {
             if state.view_seq.get() != seq {
                 return;
             }
+            state.view_loading.replace(None);
             let Some((texture, hash)) = original else {
                 return state.toast("Could not read the image");
             };

@@ -110,10 +110,14 @@ async fn run(win: &gtk4::Window) -> u32 {
         }
     }
     act("win.image-window", None);
+    // The server answers after 1.5 s: the second click must neither restart
+    // the wait nor open a second dialog.
     view(&slow);
-    sleep(300).await;
+    sleep(1000).await;
     view(&slow);
-    sleep(4000).await;
-    check("slow image clicked twice, dialog", &[500]);
+    sleep(1000).await;
+    check("slow image clicked twice, first load shown", &[500]);
+    sleep(1500).await;
+    check("slow image clicked twice, one dialog", &[500]);
     failures
 }

@@ -46,12 +46,13 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.47.12" date="2027-01-02">
+    <release version="1.47.13" date="2027-01-02">
       <description>
         <ul>
           <li>No longer crashes on quitting after the image window was opened and closed</li>
           <li>Image window: shows the right image when two documents use the same image path, or when the image was edited</li>
           <li>Image window: a slow web image no longer replaces one opened after it</li>
+          <li>Clicking a slow image again no longer restarts loading it</li>
         </ul>
       </description>
     </release>
