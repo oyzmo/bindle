@@ -146,10 +146,22 @@ fn zoom_at(picture: &ZoomPicture, scroller: &gtk4::ScrolledWindow, target: Optio
 /// The open viewer, if any: there is only ever one. Its key controller is
 /// kept so it can be swapped along with the content, and `dest` is the
 /// image reference it shows.
+///
+/// The window is held weakly: GTK disposes of a closed window only when its
+/// last reference goes, so a strong one here kept it until the thread-locals
+/// were torn down at exit.
 struct Viewer {
-    window: adw::Window,
+    window: glib::WeakRef<adw::Window>,
     keys: gtk4::EventControllerKey,
     dest: String,
+}
+
+impl Viewer {
+    /// The window while it is open; None once closed, even if something
+    /// still holds on to it for a moment.
+    fn open_window(&self) -> Option<adw::Window> {
+        self.window.upgrade().filter(|window| window.is_visible())
+    }
 }
 
 thread_local! {
@@ -159,13 +171,13 @@ thread_local! {
 /// Bring the viewer forward if it already shows `dest`; false when the
 /// image has to be loaded first.
 pub fn raise(dest: &str) -> bool {
-    VIEWER.with_borrow(|viewer| match viewer {
-        Some(viewer) if viewer.dest == dest => {
-            viewer.window.present();
-            true
-        }
-        _ => false,
-    })
+    let window = VIEWER.with_borrow(|viewer| {
+        viewer.as_ref().filter(|viewer| viewer.dest == dest).and_then(Viewer::open_window)
+    });
+    if let Some(window) = &window {
+        window.present();
+    }
+    window.is_some()
 }
 
 /// Show an image in the viewer, opening at the image's own size up to most
@@ -197,11 +209,12 @@ pub fn show(texture: &gdk::Texture, title: &str, dest: &str, parent: &impl IsA<g
     }
     let reused = VIEWER.with_borrow_mut(|viewer| {
         let viewer = viewer.as_mut()?;
-        viewer.window.remove_controller(&viewer.keys);
-        viewer.window.add_controller(keys.clone());
-        viewer.window.set_content(Some(&toolbar));
-        viewer.window.set_title(Some(title));
-        viewer.window.present();
+        let window = viewer.open_window()?;
+        window.remove_controller(&viewer.keys);
+        window.add_controller(keys.clone());
+        window.set_content(Some(&toolbar));
+        window.set_title(Some(title));
+        window.present();
         viewer.keys = keys.clone();
         viewer.dest = dest.to_string();
         Some(())
@@ -220,11 +233,8 @@ pub fn show(texture: &gdk::Texture, title: &str, dest: &str, parent: &impl IsA<g
         .content(&toolbar)
         .build();
     window.add_controller(keys.clone());
-    // On destroy rather than close-request: closing the parent destroys it
-    // too, without asking.
-    window.connect_destroy(|_| VIEWER.set(None));
     window.present();
-    VIEWER.set(Some(Viewer { window, keys, dest: dest.to_string() }));
+    VIEWER.set(Some(Viewer { window: window.downgrade(), keys, dest: dest.to_string() }));
 }
 
 /// The viewer's content for one image: toolbar view, the key controller to
