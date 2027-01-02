@@ -46,7 +46,7 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.48.2" date="2027-01-02">
+    <release version="1.48.3" date="2027-01-02">
       <description>
         <ul>
           <li>No longer crashes on quitting after the image window was opened and closed</li>
@@ -58,6 +58,7 @@
           <li>Filtering files: documents with the same name in one folder now show where each is stored, and the marked match stays marked when the list refreshes</li>
           <li>The Files panel no longer uses more and more memory as its list is redrawn</li>
           <li>Filtered Files list: the marked match stays marked when you move it to a folder, and removing it marks the one next to it</li>
+          <li>Filtered Files list: a file found again with Locate stays marked</li>
         </ul>
       </description>
     </release>

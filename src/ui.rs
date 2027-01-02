@@ -5002,21 +5002,14 @@ impl App {
         let shown = if on { items.len() as u32 } else { self.files_tree.n_items() };
         let adj = self.files_hits_view.vadjustment();
         let scroll = adj.as_ref().map_or(0.0, |a| a.value());
-        // The mark follows its document: the refresh may have reordered the
-        // matches, and filing one changes its `FileItem`. Locate changes the
-        // path but not the item. A document that is gone leaves the mark in
-        // its place, on a neighbour.
-        let old = self.files_hits_sel.selected();
+        let old = self.files_hits_sel.selected() as usize;
         let marked = self.files_hits_sel.selected_item().and_then(|o| file_item(&o));
         let old_paths = self.files_hit_paths.replace(paths);
-        let pos = {
-            let paths = self.files_hit_paths.borrow();
-            let path = old_paths.get(old as usize);
-            path.and_then(|path| paths.iter().position(|p| p == path))
-                .or_else(|| items.iter().position(|o| marked.is_some() && file_item(o.upcast_ref()) == marked))
-                .or_else(|| marked.as_ref().map(|_| (old as usize).min(items.len().saturating_sub(1))))
-                .unwrap_or(0)
-        };
+        let pos = marked.map_or(0, |marked| {
+            let now: Vec<FileItem> = items.iter().filter_map(|o| file_item(o.upcast_ref())).collect();
+            let path = old_paths.get(old).map(PathBuf::as_path);
+            marked_hit(old, &marked, path, &now, &self.files_hit_paths.borrow())
+        });
         self.files_hits.splice(0, self.files_hits.n_items(), &items);
         if !items.is_empty() {
             if typed {
@@ -8468,6 +8461,18 @@ enum FileItem {
     Header,
 }
 
+/// Where the filtered list's mark goes after a refresh: it follows its
+/// document. The item comes first, as Locate keeps it while the old path may
+/// return as a recent row; filing or unfiling replaces the item, so then the
+/// path. A document that is gone leaves the mark in its place, on a neighbour.
+fn marked_hit(old: usize, item: &FileItem, path: Option<&Path>, items: &[FileItem], paths: &[PathBuf]) -> usize {
+    items
+        .iter()
+        .position(|i| i == item)
+        .or_else(|| paths.iter().position(|p| Some(p.as_path()) == path))
+        .unwrap_or_else(|| old.min(items.len().saturating_sub(1)))
+}
+
 /// Where a drop in the Files panel lands.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FilesDrop {
@@ -8705,6 +8710,26 @@ fn md_filters() -> gio::ListStore {
 mod tests {
     use super::{markdown_dest, markdown_label, path_variant, pinned_first, variant_path};
     use std::path::PathBuf;
+
+    #[test]
+    fn the_filters_mark_follows_its_document() {
+        use super::{FileItem::{File, Recent}, marked_hit};
+        let p = PathBuf::from;
+        let (a, b, old, new) = (p("/a.md"), p("/b.md"), p("/old.md"), p("/new.md"));
+        // Locate: the old path is back as a recent row, above the document.
+        let items = [Recent(old.clone()), File(7)];
+        assert_eq!(marked_hit(0, &File(7), Some(&old), &items, &[old.clone(), new]), 1);
+        // Filed, then unfiled.
+        let paths = [a.clone(), b.clone()];
+        let filed = [Recent(a.clone()), File(8)];
+        assert_eq!(marked_hit(0, &Recent(b.clone()), Some(&b), &filed, &paths), 1);
+        let loose = [Recent(a.clone()), Recent(b.clone())];
+        assert_eq!(marked_hit(0, &File(8), Some(&b), &loose, &paths), 1);
+        // Gone: the same place, or the last row.
+        assert_eq!(marked_hit(1, &File(9), Some(&old), &loose, &paths), 1);
+        assert_eq!(marked_hit(5, &File(9), Some(&old), &loose, &paths), 1);
+        assert_eq!(marked_hit(5, &File(9), Some(&old), &[], &[]), 0);
+    }
 
     #[test]
     fn overlapping_image_loads_settle_on_the_right_one() {
