@@ -262,6 +262,8 @@ pub struct App {
     files_filter: gtk4::SearchEntry,
     files_filter_btn: gtk4::ToggleButton,
     files_filtering: Cell<bool>,
+    /// A match was just clicked: see `shield_files_tree`.
+    files_shielded: Cell<bool>,
     files_stack: gtk4::Stack,
     files_hits: gio::ListStore,
     /// The document behind each row of `files_hits`, as of its last refresh.
@@ -1228,6 +1230,7 @@ impl App {
             files_filter,
             files_filter_btn,
             files_filtering: Cell::new(false),
+            files_shielded: Cell::new(false),
             files_stack,
             files_hits,
             files_hit_paths: RefCell::default(),
@@ -5086,14 +5089,22 @@ impl App {
     /// Keep the pointer off the tree for a double-click's length: it takes
     /// the matches' place under the pointer, and the second click of a double
     /// click on a match would open or fold whatever row came up there.
-    fn shield_files_tree(&self) {
+    /// A panel shown only for the filter stays as long, or what is under it
+    /// (a snippet, a checkbox in the preview) would get that click instead.
+    fn shield_files_tree(self: &Rc<Self>) {
         let Some(tree) = self.files_stack.child_by_name("tree") else { return };
         let ms = u64::try_from(tree.settings().gtk_double_click_time()).unwrap_or(400);
         tree.set_can_target(false);
+        self.files_shielded.set(true);
+        let s = self.clone();
         // Below the priority of input: a click that waited while the document
         // loaded must still find the tree shielded.
         let end = move || {
             tree.set_can_target(true);
+            s.files_shielded.set(false);
+            if !s.show_files.get() {
+                s.apply_panels_then_render(false);
+            }
             glib::ControlFlow::Break
         };
         let wait = Duration::from_millis(ms);
@@ -6224,8 +6235,9 @@ impl App {
         let bottom = self.show_preview.get() && usable;
         // Files is navigation, not a view of the document, so it stays for
         // every kind.
-        // The filter shows a hidden panel for as long as it is open.
-        let files = self.show_files.get() || self.files_filtering.get();
+        // The filter shows a hidden panel for as long as it is open, and a
+        // double-click's length more when a click on a match closes it.
+        let files = self.show_files.get() || self.files_filtering.get() || self.files_shielded.get();
         self.files_panel.set_visible(files);
         self.top_panel.set_visible(insert);
         self.bottom_panel.set_visible(bottom);

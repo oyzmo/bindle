@@ -283,5 +283,19 @@ async fn run(app: &adw::Application) -> u32 {
     sleep(300).await;
     let hidden = !all::<gtk4::ListView>(app).iter().any(|v| v.is_mapped());
     check("shows a hidden panel only while open", shown && hidden, format!("shown {shown}, hidden again {hidden}"));
+
+    // With the panel hidden, what is under it must not come up in time for
+    // the second click either.
+    act(app, "win.files-filter");
+    entry.set_text("plan");
+    sleep(300).await;
+    row_click(app, "plan.md", gtk4::gdk::BUTTON_PRIMARY).emit_by_name::<()>("released", &[&1i32, &1f64, &1f64]);
+    sleep(100).await;
+    let list = all::<gtk4::ListView>(app).into_iter().any(|v| v.is_mapped());
+    let held = !entry.is_visible() && list && !tree_takes_clicks(app);
+    sleep(1200).await;
+    let hidden = !all::<gtk4::ListView>(app).iter().any(|v| v.is_mapped());
+    let ok = held && hidden && title(app).contains("plan.md");
+    check("a hidden panel outlasts a double click", ok, format!("held {held}, then hidden {hidden}, {}", title(app)));
     fails
 }

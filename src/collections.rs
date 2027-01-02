@@ -15,6 +15,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use gtk4::glib;
 use serde::{Deserialize, Serialize};
 
 use crate::settings::path_json;
@@ -266,7 +267,7 @@ impl Tree {
                 }
             }
         }
-        let query = query.trim().to_lowercase();
+        let query = fold(query.trim());
         let words: Vec<&str> = query.split_whitespace().collect();
         if words.is_empty() {
             return Vec::new();
@@ -277,8 +278,8 @@ impl Tree {
         let mut hits: Vec<((u8, usize), Hit)> = all
             .into_iter()
             .filter_map(|hit| {
-                let name = hit.path.file_name()?.to_string_lossy().to_lowercase();
-                let folder = hit.folder.to_lowercase();
+                let name = fold(&hit.path.file_name()?.to_string_lossy());
+                let folder = fold(&hit.folder);
                 let rank = if name.starts_with(&query) {
                     0
                 } else if words.iter().all(|w| name.contains(w)) {
@@ -691,6 +692,12 @@ fn dedup(nodes: &mut Vec<Node>, seen: &mut HashSet<PathBuf>) {
     }
 }
 
+/// For comparing names as they look: lower case, and accented letters in one
+/// form, since a file from a Mac often stores "å" as "a" and a ring.
+fn fold(text: &str) -> String {
+    glib::normalize(text.to_lowercase(), glib::NormalizeMode::DefaultCompose).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -723,6 +730,17 @@ mod tests {
         assert_eq!(t.filter("old", &loose, &history)[0].folder, "Work / Ærlige Drafts");
         assert!(names("home").is_empty());
         assert!(names("  ").is_empty());
+    }
+
+    #[test]
+    fn filter_matches_accents_however_they_are_stored() {
+        let mut t = Tree::default();
+        let folder = t.add_folder(None, "Bla\u{30a}").unwrap();
+        assert!(t.place_file(&p("/møte pa\u{30a} jobb.md"), false, Place::Into(folder)));
+        for q in ["p\u{e5}", "pa\u{30a}", "P\u{c5}", "bl\u{e5}"] {
+            assert_eq!(t.filter(q, &[], &[]).len(), 1, "{q}");
+        }
+        assert_eq!(t.filter("bla\u{30a}", &[p("/bl\u{e5}.md")], &[]).len(), 2);
     }
 
     /// Work { a, Drafts { b } }, Home {}

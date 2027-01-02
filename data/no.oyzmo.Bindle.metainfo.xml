@@ -46,7 +46,7 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.48.4" date="2027-01-02">
+    <release version="1.48.5" date="2027-01-02">
       <description>
         <ul>
           <li>No longer crashes on quitting after the image window was opened and closed</li>
@@ -60,6 +60,8 @@
           <li>Filtered Files list: the marked match stays marked when you move it to a folder, and removing it marks the one next to it</li>
           <li>Filtered Files list: a file found again with Locate stays marked</li>
           <li>Double-clicking a file in the filtered Files list no longer opens or folds another row</li>
+          <li>Files filter: a double click on a match no longer reaches what is behind a hidden Files panel</li>
+          <li>Files filter: finds names with å and other accented letters in files from a Mac</li>
         </ul>
       </description>
     </release>
