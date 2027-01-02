@@ -103,6 +103,16 @@ async fn run(win: &gtk4::Window) -> u32 {
     sleep(3000).await;
     check("slow web image on its own", &[500]);
 
+    view("assets/image.png");
+    sleep(600).await;
+    check("back to the local image", &[300]);
+    let stall = slow.replace("slow.png", "stall.png");
+    view(&stall);
+    sleep(5500).await;
+    view(&stall);
+    sleep(1000).await;
+    check("stalled web image clicked again", &[500]);
+
     for w in gtk4::Window::list_toplevels() {
         let w = w.downcast::<gtk4::Window>().unwrap();
         if w != *win {

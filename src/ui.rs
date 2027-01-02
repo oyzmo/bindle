@@ -136,6 +136,26 @@ enum AssetRead {
     Failed,
 }
 
+/// How long a "View Image" load may take before another click on the same
+/// image starts a second one: nothing times out a dead share or connection.
+const VIEW_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// An image "View Image" is loading (see `App::view_loading`).
+struct ViewLoad {
+    dest: String,
+    /// The document it was asked for in: another can use the same path.
+    doc_gen: u64,
+    /// `view_seq` of the newest load for it.
+    seq: u64,
+    started: std::time::Instant,
+}
+
+impl ViewLoad {
+    fn is_for(&self, dest: &str, doc_gen: u64) -> bool {
+        self.dest == dest && self.doc_gen == doc_gen
+    }
+}
+
 pub struct App {
     window: adw::ApplicationWindow,
     toasts: adw::ToastOverlay,
@@ -261,12 +281,11 @@ pub struct App {
     /// Bumped whenever `asset_reads` is cleared, so a read still in flight
     /// from before can't land in the new document's (or new pack's) cache.
     asset_gen: Cell<u64>,
-    /// Bumped by every "View Image", so an image that was slow to load can't
-    /// replace one asked for after it.
+    /// Counts the loads "View Image" starts, to tell two of one image apart.
     view_seq: Cell<u64>,
-    /// The image "View Image" is loading now, with the `doc_gen` it was asked
-    /// for in: clicking it again waits for that load instead of restarting it.
-    view_loading: RefCell<Option<(String, u64)>>,
+    /// The image "View Image" is loading now, if any. A load that finishes
+    /// for anything else was overtaken and is dropped.
+    view_loading: RefCell<Option<ViewLoad>>,
     /// True while an unsaved-changes dialog is up (blocks external opens).
     guard_active: Cell<bool>,
     modified: Cell<bool>,
@@ -4014,25 +4033,45 @@ impl App {
     /// another document's file can have the same relative path, and the file
     /// may have been edited since.
     fn view_image(self: &Rc<Self>, dest: &str) {
-        let request = (dest.to_string(), self.doc_gen.get());
-        if self.view_loading.borrow().as_ref() == Some(&request) {
+        let doc_gen = self.doc_gen.get();
+        // Clicked again while it loads: wait for that load rather than start
+        // over, unless it may have stalled. Then another one runs beside it
+        // and the first to finish is shown.
+        if self
+            .view_loading
+            .borrow()
+            .as_ref()
+            .is_some_and(|load| load.is_for(dest, doc_gen) && load.started.elapsed() < VIEW_RETRY_AFTER)
+        {
             return;
         }
         let separate = self.image_window.get();
-        let seq = self.view_seq.get().wrapping_add(1);
-        self.view_seq.set(seq);
         self.view_loading.replace(None);
         let remote = external_link(dest);
         if separate && remote && viewer::raise(dest) {
             return;
         }
-        self.view_loading.replace(Some(request));
+        let seq = self.view_seq.get().wrapping_add(1);
+        self.view_seq.set(seq);
+        self.view_loading.replace(Some(ViewLoad {
+            dest: dest.to_string(),
+            doc_gen,
+            seq,
+            started: std::time::Instant::now(),
+        }));
         let state = self.clone();
         let shown = dest.to_string();
         let title = dest.rsplit('/').next().unwrap_or(dest).to_string();
         let title = bundle::decode_dest(&title);
         self.load_original(dest, move |original| {
-            if state.view_seq.get() != seq {
+            // A stalled load that fails at last says nothing about the one
+            // started after it, so only the newest may report failure.
+            let wanted = state
+                .view_loading
+                .borrow()
+                .as_ref()
+                .is_some_and(|load| load.is_for(&shown, doc_gen) && (original.is_some() || load.seq == seq));
+            if !wanted {
                 return;
             }
             state.view_loading.replace(None);
