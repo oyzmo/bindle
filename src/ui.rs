@@ -187,18 +187,19 @@ impl ViewLoad {
 
     /// Settle load `seq` in `current`, which is cleared once the image shows
     /// or nothing is running for it any more. The first load to succeed is
-    /// shown — except that a local file may have been edited since an older
-    /// one read it, so there only the newest counts. Only the newest reports
-    /// failure, and an older one may still succeed after that.
-    fn finish(current: &mut Option<ViewLoad>, seq: u64, ok: bool, remote: bool) -> ViewDone {
+    /// shown, even if it read a local file before an edit: waiting for the
+    /// newest could put a slow image off for ever, and a click once it shows
+    /// reads the file again. Only the newest reports failure, and an older
+    /// one may still succeed after that.
+    fn finish(current: &mut Option<ViewLoad>, seq: u64, ok: bool) -> ViewDone {
         let Some(load) = current.as_mut().filter(|load| seq >= load.first) else {
             return ViewDone::Ignore;
         };
-        let newest = load.newest == seq;
-        if ok && (remote || newest) {
+        if ok {
             *current = None;
             return ViewDone::Show;
         }
+        let newest = load.newest == seq;
         load.running -= 1;
         if newest {
             load.started = None;
@@ -4111,7 +4112,7 @@ impl App {
         let title = dest.rsplit('/').next().unwrap_or(dest).to_string();
         let title = bundle::decode_dest(&title);
         self.load_original(dest, move |original| {
-            let done = ViewLoad::finish(&mut state.view_loading.borrow_mut(), seq, original.is_some(), remote);
+            let done = ViewLoad::finish(&mut state.view_loading.borrow_mut(), seq, original.is_some());
             let (texture, hash) = match (done, original) {
                 (ViewDone::Show, Some(original)) => original,
                 (ViewDone::ReportFailure, _) => return state.toast("Could not read the image"),
@@ -8392,30 +8393,26 @@ mod tests {
             load.add(6);
             Some(load)
         };
-        // Web: the first to finish is shown, the other ignored.
+        // The first to succeed is shown, the other ignored.
         let mut cur = two();
-        assert_eq!(ViewLoad::finish(&mut cur, 5, true, true), Show);
-        assert_eq!(ViewLoad::finish(&mut cur, 6, true, true), Ignore);
+        assert_eq!(ViewLoad::finish(&mut cur, 5, true), Show);
+        assert_eq!(ViewLoad::finish(&mut cur, 6, true), Ignore);
         // The newest fails: said at once, a click may retry, and the older
         // load can still deliver.
         let mut cur = two();
-        assert_eq!(ViewLoad::finish(&mut cur, 6, false, true), ReportFailure);
+        assert_eq!(ViewLoad::finish(&mut cur, 6, false), ReportFailure);
         assert!(!cur.as_ref().unwrap().is_fresh());
-        assert_eq!(ViewLoad::finish(&mut cur, 5, true, true), Show);
-        // Local: the older read may predate an edit, so the newest is shown.
-        let mut cur = two();
-        assert_eq!(ViewLoad::finish(&mut cur, 5, true, false), Ignore);
-        assert_eq!(ViewLoad::finish(&mut cur, 6, true, false), Show);
+        assert_eq!(ViewLoad::finish(&mut cur, 5, true), Show);
         // Both fail: one message, and nothing left pending.
         let mut cur = two();
-        assert_eq!(ViewLoad::finish(&mut cur, 5, false, true), Ignore);
+        assert_eq!(ViewLoad::finish(&mut cur, 5, false), Ignore);
         assert!(cur.as_ref().unwrap().is_fresh());
-        assert_eq!(ViewLoad::finish(&mut cur, 6, false, true), ReportFailure);
+        assert_eq!(ViewLoad::finish(&mut cur, 6, false), ReportFailure);
         assert!(cur.is_none());
         // Loads from before the current request don't touch it.
         let mut cur = Some(ViewLoad::new("a.png", 1, 9));
-        assert_eq!(ViewLoad::finish(&mut cur, 6, false, true), Ignore);
-        assert_eq!(ViewLoad::finish(&mut cur, 6, true, true), Ignore);
+        assert_eq!(ViewLoad::finish(&mut cur, 6, false), Ignore);
+        assert_eq!(ViewLoad::finish(&mut cur, 6, true), Ignore);
         assert_eq!(cur.unwrap().running, 1);
     }
 

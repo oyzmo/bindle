@@ -46,7 +46,7 @@
   </developer>
   <content_rating type="oars-1.1"/>
   <releases>
-    <release version="1.47.15" date="2027-01-02">
+    <release version="1.47.16" date="2027-01-02">
       <description>
         <ul>
           <li>No longer crashes on quitting after the image window was opened and closed</li>
